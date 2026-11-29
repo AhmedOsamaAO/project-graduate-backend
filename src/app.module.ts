@@ -5,6 +5,7 @@ import { ChangeHistoryModule } from './change-history/change-history.module';
 import { AppConfigModule } from './config/app-config.module';
 import type { AppConfig } from './config/app-config';
 import { DocumentsModule } from './documents/documents.module';
+import { EnrollmentsModule } from './enrollments/enrollments.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ReferenceDataModule } from './reference-data/reference-data.module';
 import { StaffAccessModule } from './staff-access/staff-access.module';
@@ -25,6 +26,7 @@ export class AppModule {
         StudentsModule,
         DocumentsModule,
         SupervisorsModule,
+        EnrollmentsModule,
       ],
       controllers: [AppController],
       providers: [AppService],
