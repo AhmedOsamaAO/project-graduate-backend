@@ -18,6 +18,7 @@ enum HistoryRecordType {
   DEPARTMENT
   STUDENT
   STUDENT_QUALIFICATION
+  STUDENT_ENROLLMENT
   DOCUMENT
   SUPERVISOR
 
@@ -33,6 +34,7 @@ enum HistoryAction {
   PASSWORD_CHANGED
   CREATED
   UPDATED
+  STATUS_CHANGED
   DELETED
   ARCHIVED
   RESTORED
@@ -87,6 +89,22 @@ enum EquivalencyStatus {
   REJECTED
 
   @@map("equivalency_status")
+}
+
+enum EnrollmentType {
+  MASTER
+  PHD
+  PROFESSIONAL
+
+  @@map("enrollment_type")
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+
+  @@map("enrollment_status")
 }
 
 enum DocumentType {
@@ -251,6 +269,7 @@ model Department {
   faculty        Faculty                @relation(fields: [facultyId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   qualifications StudentQualification[]
   supervisors    Supervisor[]
+  enrollments    StudentEnrollment[]
 
   @@unique([id, facultyId])
   @@unique([facultyId, name])
@@ -259,24 +278,25 @@ model Department {
 }
 
 model Supervisor {
-  id                      Int                     @id @default(autoincrement())
-  fullName                String                  @map("full_name") @db.VarChar(200)
-  academicRank            AcademicRank            @map("academic_rank")
-  affiliation             SupervisorAffiliation
-  departmentId            Int?                    @map("department_id")
-  workplace               String?                 @db.VarChar(200)
-  phone                   String?                 @db.VarChar(50)
-  email                   String?                 @db.VarChar(254)
-  nationalId              String?                 @map("national_id") @db.VarChar(50)
-  externalApprovalStatus  ExternalApprovalStatus? @map("external_approval_status")
-  externalRejectionReason String?                 @map("external_rejection_reason") @db.VarChar(500)
-  deactivatedAt           DateTime?               @map("deactivated_at") @db.Timestamptz(3)
-  version                 Int                     @default(1)
-  createdAt               DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt               DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
-  department              Department?             @relation(fields: [departmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  documents               Document[]              @relation("SupervisorDocuments")
-  fileOperations          FileOperation[]
+  id                          Int                     @id @default(autoincrement())
+  fullName                    String                  @map("full_name") @db.VarChar(200)
+  academicRank                AcademicRank            @map("academic_rank")
+  affiliation                 SupervisorAffiliation
+  departmentId                Int?                    @map("department_id")
+  workplace                   String?                 @db.VarChar(200)
+  phone                       String?                 @db.VarChar(50)
+  email                       String?                 @db.VarChar(254)
+  nationalId                  String?                 @map("national_id") @db.VarChar(50)
+  externalApprovalStatus      ExternalApprovalStatus? @map("external_approval_status")
+  externalRejectionReason     String?                 @map("external_rejection_reason") @db.VarChar(500)
+  deactivatedAt               DateTime?               @map("deactivated_at") @db.Timestamptz(3)
+  version                     Int                     @default(1)
+  createdAt                   DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                   DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
+  department                  Department?             @relation(fields: [departmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  documents                   Document[]              @relation("SupervisorDocuments")
+  fileOperations              FileOperation[]
+  academicSupervisedEnrollments StudentEnrollment[]   @relation("AcademicSupervisedEnrollments")
 
   @@index([deactivatedAt, id])
   @@index([fullName])
@@ -300,6 +320,7 @@ model Student {
   createdAt               DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt               DateTime               @updatedAt @map("updated_at") @db.Timestamptz(3)
   qualifications          StudentQualification[]
+  enrollments             StudentEnrollment[]
   documents               Document[]             @relation("StudentDocuments")
   selectedPhotoDocument   Document?              @relation("StudentSelectedPhoto", fields: [selectedPhotoDocumentId, id], references: [id, studentId], onDelete: Restrict, onUpdate: Restrict)
   fileOperations          FileOperation[]
@@ -332,6 +353,7 @@ model StudentQualification {
   faculty                   Faculty?                @relation(fields: [facultyId, institutionId], references: [id, institutionId], onDelete: Restrict, onUpdate: Restrict)
   department                Department?             @relation(fields: [departmentId, facultyId], references: [id, facultyId], onDelete: Restrict, onUpdate: Restrict)
   documents                 Document[]
+  qualifyingEnrollments     StudentEnrollment[]     @relation("EnrollmentQualifyingQualification")
 
   @@unique([id, studentId])
   @@index([studentId, archivedAt, id])
@@ -339,6 +361,35 @@ model StudentQualification {
   @@index([facultyId])
   @@index([departmentId])
   @@map("student_qualification")
+}
+
+model StudentEnrollment {
+  id                        Int                  @id @default(autoincrement())
+  studentId                 Int                  @map("student_id")
+  enrollmentType            EnrollmentType       @map("enrollment_type")
+  departmentId              Int                  @map("department_id")
+  qualifyingQualificationId Int                  @map("qualifying_qualification_id")
+  officialNumber            String               @map("official_number") @db.VarChar(100)
+  enrollmentDate            DateTime             @map("enrollment_date") @db.Date
+  status                    EnrollmentStatus     @default(ACTIVE)
+  completionDate            DateTime?            @map("completion_date") @db.Date
+  cancellationDate          DateTime?            @map("cancellation_date") @db.Date
+  cancellationReason        String?              @map("cancellation_reason") @db.VarChar(500)
+  academicSupervisorId      Int?                 @map("academic_supervisor_id")
+  version                   Int                  @default(1)
+  createdAt                 DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                 DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+  student                   Student              @relation(fields: [studentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  department                Department           @relation(fields: [departmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  qualifyingQualification   StudentQualification @relation("EnrollmentQualifyingQualification", fields: [qualifyingQualificationId, studentId], references: [id, studentId], onDelete: Restrict, onUpdate: Restrict)
+  academicSupervisor        Supervisor?          @relation("AcademicSupervisedEnrollments", fields: [academicSupervisorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([studentId, status, id])
+  @@index([qualifyingQualificationId])
+  @@index([departmentId])
+  @@index([academicSupervisorId])
+  @@index([status, enrollmentDate, id])
+  @@map("student_enrollment")
 }
 
 model Document {
