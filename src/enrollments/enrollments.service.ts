@@ -20,6 +20,7 @@ import { isUniqueConstraintError } from '../prisma/prisma-errors';
 import { PrismaService } from '../prisma/prisma.service';
 import { TransactionRunner } from '../prisma/transaction-runner';
 import { FIXED_OFFICE } from '../reference-data/fixed-office';
+import { assertLinkedThesesFit } from './thesis-enrollment';
 import { qualificationArchivedError } from '../students/qualifications.validation';
 import { StudentsService } from '../students/students.service';
 import {
@@ -453,6 +454,19 @@ export class EnrollmentsService {
         if (nextDepartmentId !== before.departmentId) {
           await assertOperatingDepartmentInTx(tx, nextDepartmentId);
         }
+
+        if (
+          data.enrollmentType !== undefined ||
+          data.enrollmentDate !== undefined ||
+          data.completionDate !== undefined ||
+          data.cancellationDate !== undefined
+        ) {
+          await assertLinkedThesesFit(tx, before.id, {
+            enrollmentType: nextEnrollmentType,
+            enrollmentDate: nextEnrollmentDate,
+            ...nextLifecycle,
+          });
+        }
         if (
           nextQualifyingQualificationId !== before.qualifyingQualificationId ||
           nextEnrollmentType !== before.enrollmentType
@@ -534,6 +548,11 @@ export class EnrollmentsService {
               before.studentId,
               before.id,
             );
+          } else {
+            await assertLinkedThesesFit(tx, before.id, {
+              ...before,
+              ...lifecycle,
+            });
           }
 
           const after = await tx.studentEnrollment.update({

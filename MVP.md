@@ -74,6 +74,7 @@ This is the implementation target, not a description of delivered features. The 
 - Follow the linked supervision and thesis resolution for academic-only thesis eligibility, registration dates, historical entry/corrections, and team constraints.
 - Register Arabic/English titles, date, and a valid current team together. Master’s teams contain 1–3 supervisors; PhD teams contain 1–4, with exactly one internal main supervisor at professor/associate-professor rank.
 - Preserve withdrawn mistaken theses instead of deleting or moving them. Allow at most one non-withdrawn thesis per enrollment, including replacement after withdrawal.
+- Per the [withdrawn thesis correction clarification](https://github.com/AhmedOsamaAO/project-graduate-backend/issues/5#issuecomment-7342622013), correcting a withdrawn thesis or its team requires explicit historical intent. Its preserved appointments still guard incompatible supervisor corrections.
 
 ### 9. Change history
 

@@ -350,6 +350,7 @@ function createFakeEnrollmentsPrisma() {
 
   const makeClient = (getWorking: () => typeof state) => ({
     $queryRaw: () => Promise.resolve([]),
+    thesis: { findMany: () => Promise.resolve([]) },
     department: {
       findUnique: ({ where }: { where: { id: number } }) =>
         Promise.resolve(
