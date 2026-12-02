@@ -7,6 +7,8 @@ import type { App } from 'supertest/types';
 import { createApplication } from '../src/bootstrap';
 import { ERROR_CODES } from '../src/common/errors/error-codes';
 import { loadAppConfig } from '../src/config/app-config';
+import { PrivateFileStorage } from '../src/documents/private-file-storage';
+import { withPostgresSession } from '../src/prisma/postgres-session';
 import { FIXED_OFFICE } from '../src/reference-data/fixed-office';
 import { provisionAndLogin } from './support/auth-helper';
 import {
@@ -52,12 +54,27 @@ async function restoredConfiguration() {
       'Restored verification requires the isolated database, login and storage described in docs/operations-runbook.md',
     );
   }
-  return loadAppConfig({
+  const marked = await withPostgresSession(databaseUrl, async (client) => {
+    const { rows } = await client.query<{ marked: boolean }>(`
+      SELECT (shobj_description(oid, 'pg_database') = 'graduate-rehearsal-only')
+        AS marked
+      FROM pg_database WHERE datname = current_database()
+    `);
+    return rows[0]?.marked;
+  });
+  if (!marked) {
+    throw new Error(
+      'The restored database must be marked graduate-rehearsal-only',
+    );
+  }
+  const config = loadAppConfig({
     NODE_ENV: 'test',
     DATABASE_URL: databaseUrl,
     PRIVATE_STORAGE_ROOT: storage,
     FRONTEND_ORIGINS: 'http://localhost:5173',
   });
+  await new PrivateFileStorage(config).assertReadableDirectories();
+  return config;
 }
 
 it('completes the postgraduate record path and reads the persisted record after restart', async () => {

@@ -1,7 +1,8 @@
 import { PrismaPg } from '@prisma/adapter-pg';
-import { constants } from 'node:fs';
-import { access, lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import {
+  API_DOCUMENT_PATH,
+  API_INSTANCE_HEADER,
+} from '../common/http/http-health';
 import type { AppConfig } from '../config/app-config';
 import { PrivateFileStorage } from '../documents/private-file-storage';
 import { PrismaClient } from '../generated/prisma/client';
@@ -28,24 +29,15 @@ export async function runRuntimeSmoke(config: AppConfig): Promise<void> {
       assertFixedOfficeHierarchy(prisma),
     );
     await check('Private storage is not readable', async () => {
-      for (const path of [
-        config.privateStorageRoot,
-        join(config.privateStorageRoot, 'staging'),
-        join(config.privateStorageRoot, 'objects'),
-      ]) {
-        if (!(await lstat(path)).isDirectory()) {
-          throw new Error('Expected a real directory');
-        }
-        await access(path, constants.R_OK | constants.X_OK);
-      }
-
+      const storage = new PrivateFileStorage(config);
+      await storage.assertReadableDirectories();
       const sample = await prisma.document.findFirst({
         where: { availability: 'AVAILABLE' },
         orderBy: { id: 'desc' },
         select: { storageKey: true, byteSize: true },
       });
       if (sample) {
-        const stream = await new PrivateFileStorage(config).openReadableObject(
+        const stream = await storage.openReadableObject(
           sample.storageKey,
           sample.byteSize,
         );
@@ -64,27 +56,35 @@ export async function runRuntimeSmoke(config: AppConfig): Promise<void> {
 
   await check('HTTP health check failed', async () => {
     const host = config.host.includes(':') ? `[${config.host}]` : config.host;
-    const origin = config.isProduction
-      ? config.frontendOrigins[0]
-      : `http://${host}:${config.port}`;
-    // Swagger JSON verifies the running HTTP surface without issuing a cookie,
-    // touching a session, or adding a public application route.
-    const response = await fetch(new URL('/api/docs-json', origin), {
-      cache: 'no-store',
-      redirect: 'error',
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error('Expected an HTTP success response');
-    }
-    const document = (await response.json()) as {
-      paths?: Record<string, { get?: unknown }>;
-    };
-    if (!document.paths?.['/api/v1/documents/{id}/download']?.get) {
-      throw new Error('Expected the records API OpenAPI document');
+    const instance = await probeHttp(`http://${host}:${config.port}`);
+    if (
+      config.isProduction &&
+      (await probeHttp(config.frontendOrigins[0])) !== instance
+    ) {
+      throw new Error('HTTPS proxy is not serving the local instance');
     }
   });
+}
+
+async function probeHttp(origin: string): Promise<string> {
+  // Swagger JSON is served without issuing a cookie or touching a session.
+  const response = await fetch(new URL(API_DOCUMENT_PATH, origin), {
+    cache: 'no-store',
+    redirect: 'error',
+    signal: AbortSignal.timeout(5_000),
+  });
+  const instance = response.headers.get(API_INSTANCE_HEADER);
+  if (!response.ok || !instance) {
+    await response.body?.cancel();
+    throw new Error('Expected an HTTP success response from the records API');
+  }
+  const document = (await response.json()) as {
+    paths?: Record<string, { get?: unknown }>;
+  };
+  if (!document.paths?.['/api/v1/documents/{id}/download']?.get) {
+    throw new Error('Expected the records API OpenAPI document');
+  }
+  return instance;
 }
 
 async function assertApplicationGrants(prisma: PrismaClient): Promise<void> {

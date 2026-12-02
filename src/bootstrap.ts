@@ -1,12 +1,17 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
-import type { Express } from 'express';
+import type { Express, RequestHandler } from 'express';
+import { randomUUID } from 'node:crypto';
 import { AppModule } from './app.module';
 import { ApiError } from './common/errors/api-error';
 import { ERROR_CODES } from './common/errors/error-codes';
 import { flattenValidationErrors } from './common/errors/validation-details';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
+import {
+  API_DOCUMENT_PATH,
+  API_INSTANCE_HEADER,
+} from './common/http/http-health';
 import { ResponseEnvelopeInterceptor } from './common/http/response-envelope.interceptor';
 import { loadAppConfig, type AppConfig } from './config/app-config';
 import { loadEnvironment } from './config/load-environment';
@@ -77,6 +82,13 @@ export function configureApplication(
     'trust proxy',
     config.environment === 'production' ? 'loopback' : false,
   );
+  // The read-only smoke probe uses this to match TLS proxy and loopback responses.
+  const instanceId = randomUUID();
+  server.use(API_DOCUMENT_PATH, ((_request, response, next) => {
+    response.setHeader(API_INSTANCE_HEADER, instanceId);
+    response.setHeader('Cache-Control', 'no-store');
+    next();
+  }) satisfies RequestHandler);
 
   setupOpenApi(app);
 }
@@ -119,7 +131,7 @@ function setupOpenApi(app: INestApplication): void {
   );
 
   SwaggerModule.setup('api/docs', app, document, {
-    jsonDocumentUrl: 'api/docs-json',
+    jsonDocumentUrl: API_DOCUMENT_PATH,
     swaggerOptions: { persistAuthorization: true },
   });
 }
