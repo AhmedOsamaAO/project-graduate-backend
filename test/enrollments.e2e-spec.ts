@@ -8,6 +8,7 @@ import {
   parseCalendarDate,
 } from '../src/common/dates/office-calendar';
 import { ERROR_CODES } from '../src/common/errors/error-codes';
+import type { ThesisView } from '../src/enrollments/theses.views';
 import {
   AcademicRank,
   DegreeLevel,
@@ -26,12 +27,14 @@ import {
 
 interface OpenApiOperation {
   responses?: Record<string, unknown>;
+  security?: Record<string, string[]>[];
 }
 
 interface OpenApiDocument {
   paths: Record<string, Record<string, OpenApiOperation>>;
   components: {
     schemas: Record<string, { properties?: Record<string, unknown> }>;
+    securitySchemes?: Record<string, unknown>;
   };
 }
 
@@ -223,6 +226,181 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
       201,
     );
   }
+
+  it('registers, corrects, replaces the team and withdraws a thesis without losing its references', async () => {
+    const student = await createStudent('Thesis Workflow', '29901011234991');
+    const qualification = await createQualification(student.id, {
+      degreeLevel: 'BACHELOR',
+      equivalencyStatus: 'NOT_REQUIRED',
+    });
+    const enrollment = await postJson<EnrollmentPayload>(
+      `/api/v1/students/${student.id}/enrollments`,
+      {
+        enrollmentType: 'MASTER',
+        departmentId: operatingDeptA.id,
+        qualifyingQualificationId: qualification.id,
+        officialNumber: 'TH-001',
+        enrollmentDate: '2025-01-01',
+      },
+      201,
+    );
+    const supervisor = await postJson<SupervisorPayload>(
+      '/api/v1/supervisors',
+      {
+        fullName: 'Thesis Lead',
+        academicRank: 'ASSOCIATE_PROFESSOR',
+        affiliation: 'INTERNAL',
+        departmentId: operatingDeptA.id,
+      },
+      201,
+    );
+    const assistant = await postJson<SupervisorPayload>(
+      '/api/v1/supervisors',
+      {
+        fullName: 'Thesis Co-supervisor',
+        academicRank: 'LECTURER',
+        affiliation: 'INTERNAL',
+        departmentId: operatingDeptB.id,
+      },
+      201,
+    );
+    const path = `/api/v1/enrollments/${enrollment.id}/theses`;
+    const team = [{ supervisorId: supervisor.id, role: 'MAIN' }];
+    const body = {
+      titleAr: 'عنوان',
+      titleEn: 'English title',
+      registrationDate: '2025-01-01',
+      team,
+    };
+    await request(app.getHttpServer()).get(path).expect(401);
+    await request(app.getHttpServer())
+      .post(path)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('Origin', staffOne.origin)
+      .send(body)
+      .expect(403);
+    for (const invalid of [
+      { titleAr: ' ' },
+      { titleEn: null },
+      { registrationDate: nextOfficeDate() },
+      { team: [] },
+      { team: [team[0], { ...team[0], role: 'CO_SUPERVISOR' }] },
+      { team: [{ supervisorId: supervisor.id, role: 'CO_SUPERVISOR' }] },
+      { team: [{ ...team[0], extra: true }] },
+    ]) {
+      await postJson(path, { ...body, ...invalid }, 400);
+    }
+    const thesis = await postJson<ThesisView>(path, body, 201);
+    expect(thesis).toMatchObject({
+      ...body,
+      enrollmentId: enrollment.id,
+      withdrawnAt: null,
+      version: 1,
+    });
+    const resource = `/api/v1/theses/${thesis.id}`;
+    await patchJson(resource, { expectedVersion: 1, enrollmentId: 999 }, 400);
+    const correctedTitle = `${'A'.repeat(499)}𝛼`;
+    const corrected = await patchJson<ThesisView>(resource, {
+      expectedVersion: 1,
+      titleEn: correctedTitle,
+    });
+    expect(corrected).toMatchObject({ titleEn: correctedTitle, version: 2 });
+    const replaced = await putJson<ThesisView>(`${resource}/team`, {
+      expectedVersion: 2,
+      team: [...team, { supervisorId: assistant.id, role: 'CO_SUPERVISOR' }],
+    });
+    expect(replaced.team).toHaveLength(2);
+    await putJson(`${resource}/team`, { team }, 400);
+    await putJson(
+      `${resource}/team`,
+      { expectedVersion: 2, team: [{ ...team[0], role: 'CO_SUPERVISOR' }] },
+      400,
+    );
+    await putJson(`${resource}/team`, { expectedVersion: 2, team }, 409);
+    const withdrawn = await postJson<ThesisView>(
+      `${resource}/withdraw`,
+      { expectedVersion: 3 },
+      200,
+    );
+    expect(withdrawn).toMatchObject({
+      version: 4,
+      team: replaced.team,
+      withdrawnAt: expect.any(String) as string,
+    });
+    const replacement = await postJson<ThesisView>(path, body, 201);
+    expect(replacement.id).not.toBe(thesis.id);
+    const read = (url: string) =>
+      request(app.getHttpServer())
+        .get(url)
+        .set('Cookie', staffOne.sessionCookie);
+    await read(resource).expect(200, { data: withdrawn });
+    await read(path).expect(200, {
+      items: [replacement],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+    });
+    await read(`${path}?includeWithdrawn=true`).expect(200, {
+      items: [replacement, withdrawn],
+      total: 2,
+      page: 1,
+      pageSize: 20,
+    });
+    const history = await read(`${resource}/history`).expect(200);
+    expect(history.body).toMatchObject({
+      total: 4,
+      items: [
+        { action: 'WITHDRAWN' },
+        { action: 'UPDATED' },
+        { action: 'UPDATED' },
+        { action: 'CREATED' },
+      ],
+    });
+    await postJson(
+      `/api/v1/students/${student.id}/archive`,
+      { expectedVersion: student.version },
+      200,
+    );
+    await patchJson(
+      `/api/v1/theses/${replacement.id}`,
+      { expectedVersion: 1, titleEn: 'Blocked' },
+      409,
+    );
+    await read(resource).expect(404);
+    await read(`${resource}?includeArchivedStudent=true`).expect(200, {
+      data: withdrawn,
+    });
+    await read(`${resource}/history`).expect(404);
+    const docs = await request(app.getHttpServer())
+      .get('/api/docs-json')
+      .expect(200);
+    const { paths, components } = docs.body as OpenApiDocument;
+    for (const [route, methods] of [
+      ['/api/v1/enrollments/{enrollmentId}/theses', ['get', 'post']],
+      ['/api/v1/theses/{id}', ['get', 'patch']],
+      ['/api/v1/theses/{id}/team', ['put']],
+      ['/api/v1/theses/{id}/withdraw', ['post']],
+      ['/api/v1/theses/{id}/history', ['get']],
+    ] as const) {
+      for (const method of methods) {
+        expect(paths[route][method].responses).toHaveProperty('409');
+        expect(paths[route][method].security).toEqual([{ cookie: [] }]);
+      }
+    }
+    expect(components.securitySchemes?.cookie).toMatchObject({
+      in: 'cookie',
+      name: 'graduate_session',
+    });
+    expect(
+      paths['/api/v1/enrollments/{enrollmentId}/theses'].post.responses?.[
+        '409'
+      ],
+    ).toMatchObject({
+      description: expect.stringContaining(
+        'THESIS_ALREADY_REGISTERED',
+      ) as string,
+    });
+  });
 
   it('requires authentication and valid CSRF/Origin for enrollment routes', async () => {
     await request(app.getHttpServer()).get('/api/v1/enrollments').expect(401);

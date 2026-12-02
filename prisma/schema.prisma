@@ -21,6 +21,7 @@ enum HistoryRecordType {
   STUDENT_ENROLLMENT
   DOCUMENT
   SUPERVISOR
+  THESIS
 
   @@map("history_record_type")
 }
@@ -39,6 +40,7 @@ enum HistoryAction {
   ARCHIVED
   RESTORED
   DEACTIVATED
+  WITHDRAWN
 
   @@map("history_action")
 }
@@ -105,6 +107,13 @@ enum EnrollmentStatus {
   CANCELLED
 
   @@map("enrollment_status")
+}
+
+enum SupervisorRole {
+  MAIN
+  CO_SUPERVISOR
+
+  @@map("supervisor_role")
 }
 
 enum DocumentType {
@@ -297,6 +306,7 @@ model Supervisor {
   documents                   Document[]              @relation("SupervisorDocuments")
   fileOperations              FileOperation[]
   academicSupervisedEnrollments StudentEnrollment[]   @relation("AcademicSupervisedEnrollments")
+  thesisMemberships           ThesisSupervisor[]
 
   @@index([deactivatedAt, id])
   @@index([fullName])
@@ -383,6 +393,7 @@ model StudentEnrollment {
   department                Department           @relation(fields: [departmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   qualifyingQualification   StudentQualification @relation("EnrollmentQualifyingQualification", fields: [qualifyingQualificationId, studentId], references: [id, studentId], onDelete: Restrict, onUpdate: Restrict)
   academicSupervisor        Supervisor?          @relation("AcademicSupervisedEnrollments", fields: [academicSupervisorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  theses                    Thesis[]
 
   @@index([studentId, status, id])
   @@index([qualifyingQualificationId])
@@ -390,6 +401,35 @@ model StudentEnrollment {
   @@index([academicSupervisorId])
   @@index([status, enrollmentDate, id])
   @@map("student_enrollment")
+}
+
+model Thesis {
+  id               Int                @id @default(autoincrement())
+  enrollmentId     Int                @map("enrollment_id")
+  titleAr          String             @map("title_ar") @db.VarChar(500)
+  titleEn          String             @map("title_en") @db.VarChar(500)
+  registrationDate DateTime           @map("registration_date") @db.Date
+  withdrawnAt      DateTime?          @map("withdrawn_at") @db.Timestamptz(3)
+  version          Int                @default(1)
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+  enrollment       StudentEnrollment  @relation(fields: [enrollmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  team             ThesisSupervisor[]
+
+  @@index([enrollmentId, withdrawnAt, id])
+  @@map("thesis")
+}
+
+model ThesisSupervisor {
+  thesisId     Int            @map("thesis_id")
+  supervisorId Int            @map("supervisor_id")
+  role         SupervisorRole
+  thesis       Thesis         @relation(fields: [thesisId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  supervisor   Supervisor     @relation(fields: [supervisorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([thesisId, supervisorId])
+  @@index([supervisorId])
+  @@map("thesis_supervisor")
 }
 
 model Document {

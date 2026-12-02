@@ -9,16 +9,29 @@ import {
   StudentEnrollmentsController,
 } from './enrollments.controller';
 import { ENROLLMENTS_CLOCK, EnrollmentsService } from './enrollments.service';
+import { ThesesService } from './theses.service';
+import { ThesisSupervisorCorrectionGuard } from './thesis-supervisor-correction-guard';
+import {
+  EnrollmentThesesController,
+  ThesesController,
+} from './theses.controller';
 
 @Module({
   imports: [ChangeHistoryModule, StudentsModule, SupervisorsModule],
-  controllers: [StudentEnrollmentsController, EnrollmentsController],
+  controllers: [
+    StudentEnrollmentsController,
+    EnrollmentsController,
+    EnrollmentThesesController,
+    ThesesController,
+  ],
   providers: [
     { provide: ENROLLMENTS_CLOCK, useValue: { now: () => new Date() } },
     EnrollmentQualificationMutationGuard,
     EnrollmentAcademicSupervisorCorrectionGuard,
     EnrollmentsService,
+    ThesesService,
+    ThesisSupervisorCorrectionGuard,
   ],
-  exports: [EnrollmentsService],
+  exports: [EnrollmentsService, ThesesService],
 })
 export class EnrollmentsModule {}
