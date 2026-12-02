@@ -120,6 +120,7 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
   }
 
   it.each([
+    'AFTER_DELETE_ADMIT',
     'AFTER_DELETE_UNLINK',
     'BEFORE_DELETE_FINALIZE',
     'AFTER_DELETE_FINALIZE',
@@ -134,7 +135,9 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
         expectedVersion: document.version,
       };
       await crashDeletion(cutPoint, document.id, document.version, key);
-      expect(await readdir(join(env.storage.path, 'objects'))).toEqual([]);
+      expect(await readdir(join(env.storage.path, 'objects'))).toHaveLength(
+        cutPoint === 'AFTER_DELETE_ADMIT' ? 1 : 0,
+      );
       const beforeRestart = await documents.getDocument(document.id, {
         includeArchived: true,
       });
@@ -160,6 +163,7 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
       await app.close();
       const restartingAt = Date.now();
       await start();
+      expect(await readdir(join(env.storage.path, 'objects'))).toEqual([]);
       const tombstone = await documents.getDocument(document.id, {
         includeArchived: true,
       });

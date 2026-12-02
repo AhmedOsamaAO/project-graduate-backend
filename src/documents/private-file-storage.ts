@@ -2,6 +2,7 @@ import { HttpStatus, Inject, Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { constants, type ReadStream } from 'node:fs';
 import {
+  access,
   lstat,
   mkdir,
   open,
@@ -55,6 +56,13 @@ export class PrivateFileStorage {
     await fsyncDirectory(this.rootDir);
     await fsyncDirectory(this.stagingDir);
     await fsyncDirectory(this.objectsDir);
+  }
+
+  async assertReadableDirectories(): Promise<void> {
+    for (const directory of [this.rootDir, this.stagingDir, this.objectsDir]) {
+      await assertRealDirectory(directory);
+      await access(directory, constants.R_OK | constants.X_OK);
+    }
   }
 
   stagingPath(stagingKey: string): string {

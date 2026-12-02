@@ -30,6 +30,7 @@
   - Validate: `npm run prisma:validate`
   - Generate after schema changes: `npm run prisma:generate` (`npm install` runs the same through `postinstall`).
   - Apply committed migrations: `npm run prisma:deploy` (requires PostgreSQL and `MIGRATION_DATABASE_URL`).
+  - Check migration status: `npm run prisma:status` (uses the operator-only connection).
   - Create/apply a development migration: `npm run prisma:migrate -- --name <name>` (requires PostgreSQL and `MIGRATION_DATABASE_URL`).
   - Studio: `npm run prisma:studio`
 - Application startup never runs migrations. Deploy them explicitly with `npm run prisma:deploy`.
@@ -41,6 +42,7 @@
 - Unit tests: `npm test -- --runInBand`; one file: `npm test -- --runInBand --runTestsByPath src/app.controller.spec.ts`. Jest's unit-test root is `src/`. Test scripts enable `--experimental-vm-modules` because the Prisma 7 generated client uses dynamic imports.
 - Database-backed tests: `npm run test:db`. The helper creates a uniquely named disposable PostgreSQL database and restricted runtime LOGIN, applies `npm run prisma:deploy` migrations with the owner connection, and drops both during teardown. It also creates/removes temporary storage outside the repository. The server comes from `TEST_DATABASE_URL` when set, otherwise `DATABASE_URL`; it needs database/role creation and drop permissions. Tests run application access as the runtime LOGIN, never the owner. Test setup loads `.env.test` before `.env`.
 - E2E tests: `npm run test:e2e`. They create the app through the shared `createApplication` bootstrap (or the exported `configureApplication` for probe routes), use the same isolated database and storage helpers, close the Nest app and Prisma connection during teardown, and load test configuration through `test/setup-test-env.ts`.
+- Operations: see `docs/operations-runbook.md` for manual release, matched backup and restore, and the two-part production smoke (`npm run smoke -- --migrations` as operator, `npm run smoke` as the service UID after build). `npm run test:file-crash` exercises all file-operation SIGKILL cut points. `npm run test:record-path` uses disposable test resources; `npm run test:record-path:restored` writes to an explicitly configured, operator-marked rehearsal copy only.
 - The unit, database, and E2E Jest configs all map relative `.js` imports back to TypeScript for generated Prisma code.
 
 ## Agent skills
