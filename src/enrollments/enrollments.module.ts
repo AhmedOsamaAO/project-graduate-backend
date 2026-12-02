@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ChangeHistoryModule } from '../change-history/change-history.module';
 import { StudentsModule } from '../students/students.module';
+import { SupervisorsModule } from '../supervisors/supervisors.module';
+import { EnrollmentAcademicSupervisorCorrectionGuard } from './enrollment-academic-supervisor-correction-guard';
 import { EnrollmentQualificationMutationGuard } from './enrollment-qualification-mutation-guard';
 import {
   EnrollmentsController,
@@ -9,11 +11,12 @@ import {
 import { ENROLLMENTS_CLOCK, EnrollmentsService } from './enrollments.service';
 
 @Module({
-  imports: [ChangeHistoryModule, StudentsModule],
+  imports: [ChangeHistoryModule, StudentsModule, SupervisorsModule],
   controllers: [StudentEnrollmentsController, EnrollmentsController],
   providers: [
     { provide: ENROLLMENTS_CLOCK, useValue: { now: () => new Date() } },
     EnrollmentQualificationMutationGuard,
+    EnrollmentAcademicSupervisorCorrectionGuard,
     EnrollmentsService,
   ],
   exports: [EnrollmentsService],

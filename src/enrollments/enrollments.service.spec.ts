@@ -1,11 +1,14 @@
 import { ChangeHistoryService } from '../change-history/change-history.service';
 import { ERROR_CODES } from '../common/errors/error-codes';
 import {
+  AcademicRank,
   DegreeLevel,
   EnrollmentStatus,
   EnrollmentType,
   EquivalencyStatus,
+  ExternalApprovalStatus,
   Prisma,
+  SupervisorAffiliation,
   type Department,
   type HistoryAction,
   type HistoryActorKind,
@@ -13,6 +16,7 @@ import {
   type Student,
   type StudentEnrollment,
   type StudentQualification,
+  type Supervisor,
 } from '../generated/prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import { StudentArchiveGuardRegistry } from '../students/student-archive-guard';
@@ -207,6 +211,76 @@ function createFakeEnrollmentsPrisma() {
       },
     ] as StudentQualification[],
     enrollments: [] as StudentEnrollment[],
+    supervisors: [
+      {
+        id: 1,
+        fullName: 'Dr. Internal Professor',
+        academicRank: AcademicRank.PROFESSOR,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: 1,
+        workplace: null,
+        phone: null,
+        email: null,
+        nationalId: null,
+        externalApprovalStatus: null,
+        externalRejectionReason: null,
+        deactivatedAt: null,
+        version: 1,
+        createdAt: baseNow,
+        updatedAt: baseNow,
+      },
+      {
+        id: 2,
+        fullName: 'Dr. Internal Associate Lecturer',
+        academicRank: AcademicRank.ASSOCIATE_LECTURER,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: 2,
+        workplace: null,
+        phone: null,
+        email: null,
+        nationalId: null,
+        externalApprovalStatus: null,
+        externalRejectionReason: null,
+        deactivatedAt: null,
+        version: 1,
+        createdAt: baseNow,
+        updatedAt: baseNow,
+      },
+      {
+        id: 3,
+        fullName: 'Dr. External Approved',
+        academicRank: AcademicRank.PROFESSOR,
+        affiliation: SupervisorAffiliation.EXTERNAL,
+        departmentId: null,
+        workplace: 'Cairo University',
+        phone: null,
+        email: null,
+        nationalId: null,
+        externalApprovalStatus: ExternalApprovalStatus.APPROVED,
+        externalRejectionReason: null,
+        deactivatedAt: null,
+        version: 1,
+        createdAt: baseNow,
+        updatedAt: baseNow,
+      },
+      {
+        id: 4,
+        fullName: 'Dr. Internal Deactivated',
+        academicRank: AcademicRank.LECTURER,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: 1,
+        workplace: null,
+        phone: null,
+        email: null,
+        nationalId: null,
+        externalApprovalStatus: null,
+        externalRejectionReason: null,
+        deactivatedAt: baseNow,
+        version: 2,
+        createdAt: baseNow,
+        updatedAt: baseNow,
+      },
+    ] as Supervisor[],
     history: [] as HistoryRow[],
     nextEnrollmentId: 1,
     nextHistoryId: 1,
@@ -293,6 +367,12 @@ function createFakeEnrollmentsPrisma() {
         Promise.resolve(
           getWorking().qualifications.find((row) => row.id === where.id) ??
             null,
+        ),
+    },
+    supervisor: {
+      findUnique: ({ where }: { where: { id: number } }) =>
+        Promise.resolve(
+          getWorking().supervisors.find((row) => row.id === where.id) ?? null,
         ),
     },
     studentEnrollment: {
@@ -440,6 +520,10 @@ function createFakeEnrollmentsPrisma() {
             'cancellationReason' in data
               ? (data.cancellationReason as string | null)
               : current.cancellationReason,
+          academicSupervisorId:
+            'academicSupervisorId' in data
+              ? (data.academicSupervisorId as number | null)
+              : current.academicSupervisorId,
           version: current.version + 1,
           updatedAt: nextTimestamp(),
         };
@@ -911,5 +995,327 @@ describe('EnrollmentsService', () => {
     expect(
       (await service.listEnrollments({ includeArchivedStudents: true })).items,
     ).toHaveLength(1);
+  });
+
+  describe('changeAcademicSupervisor', () => {
+    it('assigns, replaces, and clears an internal active supervisor of any rank on an ACTIVE PROFESSIONAL enrollment', async () => {
+      const { service } = buildService();
+      const enrollment = await service.createEnrollment(actor, 1, {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: 1,
+        qualifyingQualificationId: 10,
+        officialNumber: 'PROF-01',
+        enrollmentDate: '2026-09-01',
+      });
+      expect(enrollment.academicSupervisorId).toBeNull();
+
+      const assigned = await service.changeAcademicSupervisor(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: enrollment.version,
+          supervisorId: 1,
+        },
+      );
+      expect(assigned.academicSupervisorId).toBe(1);
+      expect(assigned.version).toBe(2);
+
+      // Replace with an ASSOCIATE_LECTURER internal supervisor
+      const replaced = await service.changeAcademicSupervisor(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: assigned.version,
+          supervisorId: 2,
+        },
+      );
+      expect(replaced.academicSupervisorId).toBe(2);
+      expect(replaced.version).toBe(3);
+
+      // Clear assignment
+      const cleared = await service.changeAcademicSupervisor(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: replaced.version,
+          supervisorId: null,
+        },
+      );
+      expect(cleared.academicSupervisorId).toBeNull();
+      expect(cleared.version).toBe(4);
+
+      const history = await service.getEnrollmentHistory(enrollment.id);
+      expect(history.items).toHaveLength(4);
+      expect(history.items[0]).toMatchObject({
+        action: 'UPDATED',
+        before: { academicSupervisorId: 2 },
+        after: { academicSupervisorId: null },
+      });
+    });
+
+    it('rejects non-PROFESSIONAL enrollments, external/deactivated/missing supervisors, unchanged supervisorId, and invalid input', async () => {
+      const { service } = buildService();
+      const master = await service.createEnrollment(actor, 1, {
+        enrollmentType: EnrollmentType.MASTER,
+        departmentId: 1,
+        qualifyingQualificationId: 10,
+        officialNumber: 'MSC-01',
+        enrollmentDate: '2026-09-01',
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, master.id, {
+          expectedVersion: master.version,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ENROLLMENT_ACADEMIC_SUPERVISOR_TYPE_CONFLICT,
+      });
+
+      const prof = await service.createEnrollment(actor, 2, {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: 1,
+        qualifyingQualificationId: 20,
+        officialNumber: 'PROF-02',
+        enrollmentDate: '2026-09-01',
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: prof.version,
+          supervisorId: undefined as unknown as number | null,
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: ERROR_CODES.VALIDATION_ERROR,
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: prof.version,
+          supervisorId: null,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ACADEMIC_SUPERVISOR_UNCHANGED,
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: prof.version,
+          supervisorId: 3, // External
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ACADEMIC_SUPERVISOR_NOT_INTERNAL,
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: prof.version,
+          supervisorId: 4, // Deactivated
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.SUPERVISOR_DEACTIVATED,
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: prof.version,
+          supervisorId: 9999,
+        }),
+      ).rejects.toMatchObject({
+        status: 404,
+        code: ERROR_CODES.NOT_FOUND,
+      });
+
+      const assigned = await service.changeAcademicSupervisor(actor, prof.id, {
+        expectedVersion: prof.version,
+        supervisorId: 1,
+      });
+      await expect(
+        service.changeAcademicSupervisor(actor, prof.id, {
+          expectedVersion: assigned.version,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ACADEMIC_SUPERVISOR_UNCHANGED,
+      });
+    });
+
+    it('requires historicalIntent=true for ended enrollments and still enforces eligibility rules', async () => {
+      const { service } = buildService();
+      const ended = await service.createEnrollment(actor, 1, {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: 1,
+        qualifyingQualificationId: 10,
+        officialNumber: 'PROF-ENDED',
+        enrollmentDate: '2026-09-01',
+        status: EnrollmentStatus.COMPLETED,
+        completionDate: '2026-11-01',
+        historicalIntent: true,
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, ended.id, {
+          expectedVersion: ended.version,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ENROLLMENT_ENDED,
+      });
+
+      // Historical correction still rejects deactivated supervisors
+      await expect(
+        service.changeAcademicSupervisor(actor, ended.id, {
+          expectedVersion: ended.version,
+          supervisorId: 4,
+          historicalIntent: true,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.SUPERVISOR_DEACTIVATED,
+      });
+
+      const assigned = await service.changeAcademicSupervisor(actor, ended.id, {
+        expectedVersion: ended.version,
+        supervisorId: 1,
+        historicalIntent: true,
+      });
+      expect(assigned.academicSupervisorId).toBe(1);
+
+      // Clearing an ended enrollment without historicalIntent is also rejected
+      await expect(
+        service.changeAcademicSupervisor(actor, ended.id, {
+          expectedVersion: assigned.version,
+          supervisorId: null,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.ENROLLMENT_ENDED,
+      });
+
+      const cleared = await service.changeAcademicSupervisor(actor, ended.id, {
+        expectedVersion: assigned.version,
+        supervisorId: null,
+        historicalIntent: true,
+      });
+      expect(cleared.academicSupervisorId).toBeNull();
+
+      const history = await service.getEnrollmentHistory(ended.id);
+      expect(history.items[0].after).toMatchObject({
+        academicSupervisorId: null,
+        historicalIntent: true,
+      });
+    });
+
+    it('enforces stale version and blocks archived students until restored', async () => {
+      const { fakePrisma, service } = buildService();
+      const enrollment = await service.createEnrollment(actor, 1, {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: 1,
+        qualifyingQualificationId: 10,
+        officialNumber: 'PROF-ARCH',
+        enrollmentDate: '2026-09-01',
+      });
+
+      await expect(
+        service.changeAcademicSupervisor(actor, enrollment.id, {
+          expectedVersion: 99,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.STALE_VERSION,
+      });
+
+      fakePrisma.getState().students[0].archivedAt = fixedNow;
+      await expect(
+        service.changeAcademicSupervisor(actor, enrollment.id, {
+          expectedVersion: enrollment.version,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.STUDENT_ARCHIVED,
+      });
+    });
+
+    it('preserves an existing assignment after supervisor deactivation, allows clearing it, and blocks re-adding it', async () => {
+      const { fakePrisma, service } = buildService();
+      const enrollment = await service.createEnrollment(actor, 1, {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: 1,
+        qualifyingQualificationId: 10,
+        officialNumber: 'PROF-SURV',
+        enrollmentDate: '2026-09-01',
+      });
+
+      const assigned = await service.changeAcademicSupervisor(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: enrollment.version,
+          supervisorId: 1,
+        },
+      );
+
+      // Deactivate supervisor 1 directly in fake state
+      fakePrisma.getState().supervisors[0].deactivatedAt = fixedNow;
+
+      // Normal enrollment update and status transition succeed and preserve assignment
+      const patched = await service.updateEnrollment(actor, enrollment.id, {
+        expectedVersion: assigned.version,
+        officialNumber: 'PROF-SURV-2',
+      });
+      expect(patched.academicSupervisorId).toBe(1);
+
+      const completed = await service.changeEnrollmentStatus(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: patched.version,
+          status: EnrollmentStatus.COMPLETED,
+          completionDate: '2026-11-10',
+        },
+      );
+      expect(completed.academicSupervisorId).toBe(1);
+
+      const reactivated = await service.changeEnrollmentStatus(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: completed.version,
+          status: EnrollmentStatus.ACTIVE,
+        },
+      );
+      expect(reactivated.academicSupervisorId).toBe(1);
+
+      // Clearing a deactivated supervisor succeeds
+      const cleared = await service.changeAcademicSupervisor(
+        actor,
+        enrollment.id,
+        {
+          expectedVersion: reactivated.version,
+          supervisorId: null,
+        },
+      );
+      expect(cleared.academicSupervisorId).toBeNull();
+
+      // Re-adding the same deactivated supervisor is a new appointment and is rejected
+      await expect(
+        service.changeAcademicSupervisor(actor, enrollment.id, {
+          expectedVersion: cleared.version,
+          supervisorId: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: ERROR_CODES.SUPERVISOR_DEACTIVATED,
+      });
+    });
   });
 });

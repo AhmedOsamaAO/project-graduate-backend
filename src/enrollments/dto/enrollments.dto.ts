@@ -303,6 +303,31 @@ export class UpdateEnrollmentStatusDto {
   cancellationReason?: string | null;
 }
 
+export class UpdateEnrollmentAcademicSupervisorDto {
+  @PositiveInt4Field(1)
+  expectedVersion!: number;
+
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    minimum: 1,
+    maximum: MAX_POSTGRES_INT4,
+    example: 5,
+    description:
+      'Active INTERNAL supervisor ID to assign as academic supervisor, or null to clear.',
+  })
+  @ValidateIf((_obj, value) => value !== null)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_POSTGRES_INT4)
+  supervisorId!: number | null;
+
+  @OptionalHistoricalIntentField(
+    'Required (true) when assigning, replacing, or clearing the academic supervisor of a COMPLETED or CANCELLED enrollment.',
+  )
+  historicalIntent?: boolean;
+}
+
 export class EnrollmentDto {
   @ApiProperty({ example: 1 })
   id!: number;
