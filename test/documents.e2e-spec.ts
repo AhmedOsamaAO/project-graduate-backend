@@ -16,6 +16,7 @@ import {
   type FileOperationFaultCutPoint,
 } from '../src/documents/file-operation-executor';
 import { createBufferUploadSource } from '../src/documents/multipart-upload';
+import { PrivateFileStorage } from '../src/documents/private-file-storage';
 import {
   DegreeLevel,
   DocumentAvailability,
@@ -215,6 +216,105 @@ describe('student documents, downloads, and selected photo HTTP API (e2e)', () =
       operationIdHeader: res.headers['x-file-operation-id'],
     };
   }
+
+  it('permanently deletes only the confirmed archived file and replays the tombstone', async () => {
+    const student = await createStudent(
+      'Deletion E2E Student',
+      '00000000002501',
+    );
+    const { document } = await uploadDocument(student.id, {
+      documentType: DocumentType.OTHER,
+      filename: 'delete-me.pdf',
+      data: buildValidPdf(),
+    });
+    const path = `/api/v1/documents/${document.id}`;
+    const key = nextKey('permanent-delete');
+    const command = (
+      expectedVersion: number,
+      confirmDocumentId = document.id,
+    ) =>
+      request(app.getHttpServer())
+        .post(`${path}/permanent-delete`)
+        .set('Origin', staffOne.origin)
+        .set('Cookie', staffOne.sessionCookie)
+        .set('X-CSRF-Token', staffOne.csrfToken)
+        .set('Idempotency-Key', key)
+        .send({ expectedVersion, confirmDocumentId });
+
+    await request(app.getHttpServer())
+      .post(`${path}/permanent-delete`)
+      .expect(401);
+    await command(document.version, document.id + 1).expect(400);
+    await command(document.version).expect(409);
+    const archived = await request(app.getHttpServer())
+      .post(`${path}/archive`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({ expectedVersion: document.version })
+      .expect(200);
+    const version = (archived.body as { data: DocumentPayload }).data.version;
+    await command(document.version).expect(409);
+    const flush = jest
+      .spyOn(app.get(PrivateFileStorage), 'flushObjectsDirectory')
+      .mockRejectedValueOnce(new Error('test directory flush failure'));
+    try {
+      const pending = await command(version).expect(202);
+      expect(pending.body).toMatchObject({
+        data: {
+          status: 'IN_PROGRESS',
+          failureCode: 'FILE_STORAGE_UNAVAILABLE',
+          completedAt: null,
+        },
+      });
+      expect(pending.headers['x-file-operation-id']).toMatch(/^\d+$/);
+      await request(app.getHttpServer())
+        .get(`${path}/download?includeArchived=true`)
+        .set('Cookie', staffOne.sessionCookie)
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'DOCUMENT_DELETE_PENDING' }),
+        );
+    } finally {
+      flush.mockRestore();
+    }
+    const deleted = await command(version).expect(200);
+    const tombstone = (deleted.body as { data: DocumentPayload }).data;
+    expect(tombstone).toMatchObject({
+      id: document.id,
+      studentId: student.id,
+      availability: 'DELETED',
+      deletedByStaffUserId: staffOne.user.id,
+    });
+    expect(tombstone).not.toHaveProperty('storageKey');
+    const replay = await command(version).expect(200);
+    expect(replay.body).toEqual(deleted.body);
+    expect(replay.headers['x-file-operation-id']).toBe(
+      deleted.headers['x-file-operation-id'],
+    );
+    const status = await request(app.getHttpServer())
+      .get('/api/v1/file-operations/by-key')
+      .query({ kind: 'DELETE', idempotencyKey: key })
+      .set('Cookie', staffOne.sessionCookie)
+      .expect(200);
+    expect(status.body).toMatchObject({
+      data: { status: 'COMPLETED', documentId: document.id, failureCode: null },
+    });
+    await request(app.getHttpServer())
+      .get(`${path}/download?includeArchived=true`)
+      .set('Cookie', staffOne.sessionCookie)
+      .expect(409)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ code: 'DOCUMENT_DELETED' }),
+      );
+    const api = await request(app.getHttpServer())
+      .get('/api/docs-json')
+      .expect(200);
+    const paths = (api.body as OpenApiDocument).paths;
+    expect(
+      paths['/api/v1/documents/{id}/permanent-delete'].post.responses,
+    ).toHaveProperty('202');
+  });
 
   it('requires authentication, CSRF token, and allowed Origin across all document, selected-photo, download, and operation endpoints', async () => {
     const student = await createStudent(

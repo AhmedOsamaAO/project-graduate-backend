@@ -23,15 +23,8 @@ async function main(): Promise<void> {
     ? Number(rawQualificationId)
     : null;
 
-  if (
-    !cutPoint ||
-    !Number.isInteger(staffUserId) ||
-    !Number.isInteger(studentId) ||
-    !idempotencyKey
-  ) {
-    throw new Error(
-      'Missing required crash-upload-worker environment variables',
-    );
+  if (!cutPoint || !Number.isInteger(staffUserId) || !idempotencyKey) {
+    throw new Error('Missing required crash worker environment variables');
   }
 
   const config = loadAppConfig();
@@ -52,23 +45,34 @@ async function main(): Promise<void> {
 
   try {
     const documents = moduleRef.get(DocumentsService);
-    const source = createBufferUploadSource({
-      documentType: DocumentType.TRANSCRIPT,
-      qualificationId,
-      originalFileName:
-        payloadMode === 'invalid-pdf' ? 'spoof.pdf' : 'transcript.pdf',
-      content:
-        payloadMode === 'invalid-pdf'
-          ? Buffer.from('not a real pdf payload', 'utf8')
-          : buildValidPdf('Crash Worker Upload'),
-    });
-
-    await documents.uploadStudentDocument(
-      { staffUserId },
-      studentId,
-      idempotencyKey,
-      source,
-    );
+    if (process.env.WORKER_DOCUMENT_ID) {
+      const documentId = Number(process.env.WORKER_DOCUMENT_ID);
+      await documents.permanentlyDeleteDocument(
+        { staffUserId },
+        documentId,
+        idempotencyKey,
+        {
+          expectedVersion: Number(process.env.WORKER_DOCUMENT_VERSION),
+          confirmDocumentId: documentId,
+        },
+      );
+    } else {
+      await documents.uploadStudentDocument(
+        { staffUserId },
+        studentId,
+        idempotencyKey,
+        createBufferUploadSource({
+          documentType: DocumentType.TRANSCRIPT,
+          qualificationId,
+          originalFileName:
+            payloadMode === 'invalid-pdf' ? 'spoof.pdf' : 'transcript.pdf',
+          content:
+            payloadMode === 'invalid-pdf'
+              ? Buffer.from('not a real pdf payload', 'utf8')
+              : buildValidPdf('Crash Worker Upload'),
+        }),
+      );
+    }
   } finally {
     await moduleRef.close().catch(() => undefined);
   }

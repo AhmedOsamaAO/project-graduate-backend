@@ -481,6 +481,7 @@ model FileOperation {
   executorId             String?             @map("executor_id") @db.VarChar(64)
   claimToken             String?             @map("claim_token") @db.VarChar(64)
   leaseExpiresAt         DateTime?           @map("lease_expires_at") @db.Timestamptz(3)
+  deleteUnlinkStarted    Boolean             @default(false) @map("delete_unlink_started")
   errorStatus            Int?                @map("error_status")
   errorCode              String?             @map("error_code") @db.VarChar(100)
   errorMessage           String?             @map("error_message") @db.VarChar(300)

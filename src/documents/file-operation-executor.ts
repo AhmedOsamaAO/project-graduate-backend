@@ -9,6 +9,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { Client } from 'pg';
 import {
   appendStaffRecordHistory,
   type StaffActor,
@@ -66,7 +67,11 @@ export type FileOperationFaultCutPoint =
   | 'AFTER_STAGING_WRITE'
   | 'AFTER_PREPARE_BEFORE_PUBLISH'
   | 'AFTER_CLEANUP_CLAIM_BEFORE_UNLINK'
-  | 'AFTER_PUBLISH_BEFORE_RESPONSE';
+  | 'AFTER_PUBLISH_BEFORE_RESPONSE'
+  | 'AFTER_DELETE_ADMIT'
+  | 'AFTER_DELETE_UNLINK'
+  | 'BEFORE_DELETE_FINALIZE'
+  | 'AFTER_DELETE_FINALIZE';
 
 export interface FileOperationFaultHook {
   onCutPoint(
@@ -75,7 +80,7 @@ export interface FileOperationFaultHook {
   ): Promise<void> | void;
 }
 
-export type UploadExecutionResult =
+export type FileExecutionResult =
   | {
       readonly kind: 'COMPLETED';
       readonly operationId: number;
@@ -91,6 +96,9 @@ interface SanitizedFailure {
   readonly code: string;
   readonly message: string;
 }
+
+// Separate advisory lock namespaces can use the same integer operation IDs.
+const DOCUMENT_DELETION_LOCK = 52_025;
 
 type UploadTarget =
   | { readonly ownerKind: 'STUDENT'; readonly studentId: number }
@@ -194,7 +202,7 @@ export class FileOperationExecutor
     studentId: number,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     const validStudentId = validatePositiveInt4(studentId, 'studentId');
     return this.enqueueUpload(
       actor,
@@ -209,7 +217,7 @@ export class FileOperationExecutor
     supervisorId: number,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     const validSupervisorId = validatePositiveInt4(
       supervisorId,
       'supervisorId',
@@ -227,7 +235,7 @@ export class FileOperationExecutor
     target: UploadTarget,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     const validKey = validateIdempotencyKey(idempotencyKey);
 
     if (this.shuttingDown) {
@@ -240,11 +248,213 @@ export class FileOperationExecutor
       );
     }
 
-    const work = this.runUpload(actor, target, validKey, source).finally(() => {
+    return this.track(this.runUpload(actor, target, validKey, source));
+  }
+
+  executeDeletion(admit: () => Promise<number>): Promise<FileExecutionResult> {
+    if (this.shuttingDown) {
+      return Promise.reject(
+        new ApiError(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          ERROR_CODES.SERVICE_UNAVAILABLE,
+          'Service is shutting down and cannot accept file deletions',
+        ),
+      );
+    }
+    return this.track(this.runDeletion(admit));
+  }
+
+  private track<T>(task: Promise<T>): Promise<T> {
+    const work = task.finally(() => {
       this.activeTasks.delete(work);
     });
     this.activeTasks.add(work);
     return work;
+  }
+
+  private async runDeletion(
+    admit: () => Promise<number>,
+  ): Promise<FileExecutionResult> {
+    const operationId = await admit();
+    await this.triggerCutPoint('AFTER_DELETE_ADMIT', operationId);
+    const lookup = { where: { id: operationId } };
+    let operation = await this.prisma.fileOperation.findUniqueOrThrow(lookup);
+    if (operation.status !== FileOperationStatus.COMPLETED) {
+      await this.tryExecuteDeletion(operationId);
+      operation = await this.prisma.fileOperation.findUniqueOrThrow(lookup);
+    }
+    if (
+      operation.status === FileOperationStatus.COMPLETED &&
+      operation.documentId !== null
+    ) {
+      const document = await this.prisma.document.findUniqueOrThrow({
+        where: { id: operation.documentId },
+      });
+      return {
+        kind: 'COMPLETED',
+        operationId,
+        document: documentView(document),
+      };
+    }
+    return { kind: 'PENDING', operation: fileOperationView(operation) };
+  }
+
+  private async tryExecuteDeletion(operationId: number): Promise<void> {
+    if (this.inFlightIds.has(operationId)) return;
+    this.inFlightIds.add(operationId);
+
+    // A session lock survives transaction boundaries and releases on process
+    // death, so neither a lease timeout nor a startup sweep steals live work.
+    const claim = new Client({
+      connectionString: this.config.databaseUrl,
+      connectionTimeoutMillis: 5_000,
+    });
+    claim.on('error', () => {
+      this.logger.warn(
+        `Deletion claim connection lost for operation ${operationId}`,
+      );
+    });
+    try {
+      await claim.connect();
+      const result = await claim.query<{ locked: boolean }>(
+        'SELECT pg_try_advisory_lock($1, $2) AS locked',
+        [DOCUMENT_DELETION_LOCK, operationId],
+      );
+      if (result.rows[0].locked) await this.executeClaimedDeletion(operationId);
+    } catch {
+      this.logger.warn(
+        `Could not execute pending deletion operation ${operationId}`,
+      );
+    } finally {
+      await claim.end().catch(() => undefined);
+      this.inFlightIds.delete(operationId);
+    }
+  }
+
+  private async executeClaimedDeletion(operationId: number): Promise<void> {
+    const operation = await this.prisma.fileOperation.findUniqueOrThrow({
+      where: { id: operationId },
+      include: { document: true },
+    });
+    if (
+      operation.kind !== FileOperationKind.DELETE ||
+      operation.status !== FileOperationStatus.IN_PROGRESS
+    )
+      return;
+
+    const { document, storageKey } = operation;
+    let unlinkStarted = operation.deleteUnlinkStarted;
+    try {
+      if (
+        document?.availability !== DocumentAvailability.DELETE_PENDING ||
+        document.storageKey !== storageKey
+      )
+        throw new Error('Deletion intent does not match the pending document');
+
+      // Check presence again before opening the crash-recovery window. A
+      // missing file with no possibly-executed unlink is an integrity incident.
+      await this.storage.verifyObjectForDeletion(
+        storageKey,
+        document.byteSize,
+        unlinkStarted,
+      );
+      if (!unlinkStarted) {
+        await this.prisma.fileOperation.update({
+          where: { id: operationId },
+          data: { deleteUnlinkStarted: true },
+        });
+        unlinkStarted = true;
+      }
+      try {
+        await this.storage.unlinkAuthorizedObject(
+          storageKey,
+          operation.deleteUnlinkStarted,
+        );
+      } catch (error: unknown) {
+        // A definite rejection of the first unlink does not explain future
+        // absence. Retain the marker if an earlier attempt may have succeeded.
+        if (error instanceof ApiError && !operation.deleteUnlinkStarted) {
+          unlinkStarted = false;
+        }
+        throw error;
+      }
+      await this.triggerCutPoint('AFTER_DELETE_UNLINK', operationId);
+      // Flush even if a recovering executor found that the file was absent.
+      await this.storage.flushObjectsDirectory();
+      await this.triggerCutPoint('BEFORE_DELETE_FINALIZE', operationId);
+      await this.finalizeDeletion(operationId, document.id);
+      await this.triggerCutPoint('AFTER_DELETE_FINALIZE', operationId);
+    } catch (error: unknown) {
+      const failureCode =
+        error instanceof ApiError &&
+        error.code === ERROR_CODES.FILE_STORAGE_INTEGRITY
+          ? error.code
+          : ERROR_CODES.FILE_STORAGE_UNAVAILABLE;
+      this.logger.warn(
+        `Deletion operation ${operationId} remains pending (${failureCode})`,
+      );
+      await this.prisma.fileOperation.updateMany({
+        where: { id: operationId, status: FileOperationStatus.IN_PROGRESS },
+        data: {
+          deleteUnlinkStarted: unlinkStarted,
+          errorStatus: HttpStatus.SERVICE_UNAVAILABLE,
+          errorCode: failureCode,
+          errorMessage:
+            failureCode === ERROR_CODES.FILE_STORAGE_INTEGRITY
+              ? 'The expected document file could not be verified; storage needs inspection'
+              : 'Deletion could not be completed; the operation remains retryable',
+        },
+      });
+    }
+  }
+
+  private async finalizeDeletion(
+    operationId: number,
+    documentId: number,
+  ): Promise<void> {
+    // This timestamp records the tombstone, not the time of the physical unlink.
+    const completedAt = this.clock.now();
+    await this.transactions.run(completedAt, async (tx, now) => {
+      const operation = await lockFileOperation(tx, operationId);
+      if (operation?.status !== FileOperationStatus.IN_PROGRESS) return;
+      const before = await tx.document.findUniqueOrThrow({
+        where: {
+          id: documentId,
+          availability: DocumentAvailability.DELETE_PENDING,
+        },
+      });
+      const after = await tx.document.update({
+        where: { id: documentId },
+        data: {
+          availability: DocumentAvailability.DELETED,
+          deletedAt: now,
+          deletedByStaffUserId: operation.requestedByStaffUserId,
+          version: { increment: 1 },
+        },
+      });
+      await appendStaffRecordHistory(
+        tx,
+        { staffUserId: operation.requestedByStaffUserId },
+        {
+          recordType: 'DOCUMENT',
+          recordId: documentId,
+          action: 'DELETED',
+          before: documentView(before),
+          after: documentView(after),
+          operationCorrelation: `file-operation:${operationId}:delete`,
+        },
+      );
+      await tx.fileOperation.update({
+        where: { id: operationId },
+        data: {
+          status: FileOperationStatus.COMPLETED,
+          completedAt: now,
+          errorStatus: null,
+          errorCode: null,
+          errorMessage: null,
+        },
+      });
+    });
   }
 
   private stopTimer(): void {
@@ -272,7 +482,7 @@ export class FileOperationExecutor
     target: UploadTarget,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     const existing = await this.prisma.fileOperation.findUnique({
       where: {
         requestedByStaffUserId_kind_idempotencyKey: {
@@ -468,7 +678,7 @@ export class FileOperationExecutor
     existing: FileOperation,
     target: UploadTarget,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     const received = await source.hashWithoutStoring(
       this.config.uploadMaxBytes,
     );
@@ -677,7 +887,7 @@ export class FileOperationExecutor
 
   private async probeAmbiguousPublishCommit(
     operationId: number,
-  ): Promise<UploadExecutionResult | null> {
+  ): Promise<FileExecutionResult | null> {
     const op = await this.prisma.fileOperation
       .findUnique({ where: { id: operationId } })
       .catch(() => null);
@@ -754,7 +964,6 @@ export class FileOperationExecutor
     const now = this.clock.now();
     const candidates = await this.prisma.fileOperation.findMany({
       where: {
-        kind: FileOperationKind.UPLOAD,
         status: {
           in: [
             FileOperationStatus.IN_PROGRESS,
@@ -762,10 +971,14 @@ export class FileOperationExecutor
           ],
         },
       },
-      orderBy: { id: 'asc' },
+      orderBy: [{ kind: 'desc' }, { id: 'asc' }],
     });
 
     for (const candidate of candidates) {
+      if (candidate.kind === FileOperationKind.DELETE) {
+        await this.tryExecuteDeletion(candidate.id);
+        continue;
+      }
       if (this.inFlightIds.has(candidate.id)) {
         continue;
       }

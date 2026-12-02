@@ -1,5 +1,6 @@
 import { HttpStatus, Inject, Injectable, Optional } from '@nestjs/common';
 import type { ReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
 import {
   appendStaffRecordHistory,
   type ChangeHistoryEntryView,
@@ -13,8 +14,9 @@ import type { PageQueryDto } from '../common/http/page-query.dto';
 import {
   DocumentAvailability,
   DocumentType,
-  type FileOperationKind,
+  FileOperationKind,
   type Document,
+  type FileOperation,
   type Prisma,
 } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -41,6 +43,7 @@ import {
   documentDeletedError,
   documentNotArchivedError,
   documentSelectedAsPhotoError,
+  idempotencyKeyConflictError,
   invalidDocumentTypeForMimeError,
   validateDocumentDisposition,
   validateDocumentType,
@@ -69,10 +72,13 @@ import {
   DOCUMENTS_CLOCK,
   FileOperationExecutor,
   type DocumentsClock,
-  type UploadExecutionResult,
+  type FileExecutionResult,
 } from './file-operation-executor';
 import type { UploadSource } from './multipart-upload';
-import { PrivateFileStorage } from './private-file-storage';
+import {
+  fileStorageUnavailableError,
+  PrivateFileStorage,
+} from './private-file-storage';
 
 export interface ListStudentDocumentsInput {
   readonly page?: number;
@@ -115,6 +121,11 @@ export interface UpdateDocumentInput {
   readonly qualificationId?: number | null;
   readonly documentType?: DocumentType;
   readonly description?: string | null;
+}
+
+export interface ConfirmDocumentDeletionInput {
+  readonly expectedVersion: number;
+  readonly confirmDocumentId: number;
 }
 
 export interface DocumentHistoryQueryInput extends Partial<
@@ -277,10 +288,17 @@ export class DocumentsService {
     const row = await this.findVisibleDocumentOrThrow(validId, includeArchived);
     assertAvailableDocument(row.availability);
 
-    const stream = await this.storage.openReadableObject(
-      row.storageKey,
-      row.byteSize,
-    );
+    const stream = await this.storage
+      .openReadableObject(row.storageKey, row.byteSize)
+      .catch(async (error: unknown) => {
+        // A request that observed AVAILABLE may have lost the race to unlink.
+        const current = await this.findVisibleDocumentOrThrow(
+          validId,
+          includeArchived,
+        );
+        assertAvailableDocument(current.availability);
+        throw error;
+      });
     const contentDisposition = buildContentDisposition(
       row.originalFileName,
       row.mimeType,
@@ -317,7 +335,7 @@ export class DocumentsService {
     studentId: number,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     return this.executor.executeStudentUpload(
       actor,
       studentId,
@@ -331,13 +349,112 @@ export class DocumentsService {
     supervisorId: number,
     idempotencyKey: string,
     source: UploadSource,
-  ): Promise<UploadExecutionResult> {
+  ): Promise<FileExecutionResult> {
     return this.executor.executeSupervisorUpload(
       actor,
       supervisorId,
       idempotencyKey,
       source,
     );
+  }
+
+  permanentlyDeleteDocument(
+    actor: StaffActor,
+    id: number,
+    idempotencyKey: string,
+    input: ConfirmDocumentDeletionInput,
+  ): Promise<FileExecutionResult> {
+    const documentId = validatePositiveInt4(id, 'id');
+    const expectedVersion = validatePositiveInt4(
+      input.expectedVersion,
+      'expectedVersion',
+    );
+    const confirmDocumentId = validatePositiveInt4(
+      input.confirmDocumentId,
+      'confirmDocumentId',
+    );
+    if (confirmDocumentId !== documentId) {
+      throw validationError(
+        'confirmDocumentId',
+        'confirmDocumentId must match the target document ID',
+      );
+    }
+    const scope = {
+      requestedByStaffUserId: actor.staffUserId,
+      kind: FileOperationKind.DELETE,
+      idempotencyKey: validateIdempotencyKey(idempotencyKey),
+    };
+    const requestFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify({ documentId, expectedVersion, confirmDocumentId }),
+      )
+      .digest('hex');
+
+    return this.executor.executeDeletion(async () => {
+      const findReplay = async (): Promise<FileOperation | null> => {
+        const existing = await this.prisma.fileOperation.findUnique({
+          where: { requestedByStaffUserId_kind_idempotencyKey: scope },
+        });
+        if (existing && existing.requestFingerprint !== requestFingerprint) {
+          throw idempotencyKeyConflictError();
+        }
+        return existing;
+      };
+      const replay = await findReplay();
+      if (replay) return replay.id;
+
+      try {
+        const candidate = await this.prisma.document.findUnique({
+          where: { id: documentId },
+        });
+        if (!candidate) throw notFoundError('Document not found');
+        assertDeletableDocument(candidate, expectedVersion);
+        await this.storage
+          .verifyObjectForDeletion(candidate.storageKey, candidate.byteSize)
+          .catch((error: unknown) => {
+            if (error instanceof ApiError) throw error;
+            throw fileStorageUnavailableError();
+          });
+
+        return await this.runVersionedMutation(
+          documentId,
+          expectedVersion,
+          undefined,
+          async (tx, before, selectedPhotoId) => {
+            assertDeletableDocument(before, expectedVersion);
+            if (selectedPhotoId === before.id) {
+              throw documentSelectedAsPhotoError(
+                'Clear or replace the selected photo before deleting it',
+              );
+            }
+            const operation = await tx.fileOperation.create({
+              data: {
+                ...scope,
+                requestFingerprint,
+                documentId,
+                studentId: before.studentId,
+                supervisorId: before.supervisorId,
+                storageKey: before.storageKey,
+              },
+            });
+            await tx.document.update({
+              where: { id: documentId },
+              data: {
+                availability: DocumentAvailability.DELETE_PENDING,
+                version: { increment: 1 },
+              },
+            });
+            return operation.id;
+          },
+        );
+      } catch (error: unknown) {
+        // A concurrent identical request or an ambiguous commit may have
+        // admitted this exact command already.
+        const raced = await findReplay();
+        if (raced) return raced.id;
+        throw error;
+      }
+    });
   }
 
   async updateDocument(
@@ -717,17 +834,33 @@ export class DocumentsService {
         if (!before) {
           throw notFoundError('Document not found');
         }
-        if (before.version !== original.expectedVersion) {
-          throw new ApiError(
-            HttpStatus.CONFLICT,
-            ERROR_CODES.STALE_VERSION,
-            'Document record has changed; refresh and retry with the current version',
-          );
-        }
+        assertDocumentVersion(before, original.expectedVersion);
         assertAvailableDocument(before.availability);
 
         return execute(tx, before, studentSelectedPhotoId, original.payload);
       },
+    );
+  }
+}
+
+function assertDeletableDocument(
+  document: Document,
+  expectedVersion: number,
+): void {
+  assertDocumentVersion(document, expectedVersion);
+  assertAvailableDocument(document.availability);
+  if (document.archivedAt === null) throw documentNotArchivedError();
+}
+
+function assertDocumentVersion(
+  document: Document,
+  expectedVersion: number,
+): void {
+  if (document.version !== expectedVersion) {
+    throw new ApiError(
+      HttpStatus.CONFLICT,
+      ERROR_CODES.STALE_VERSION,
+      'Document record has changed; refresh and retry with the current version',
     );
   }
 }

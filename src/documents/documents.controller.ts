@@ -49,8 +49,9 @@ import {
   validateIdempotencyKey,
 } from './documents.validation';
 import type { DocumentView, FileOperationView } from './documents.views';
-import type { UploadExecutionResult } from './file-operation-executor';
+import type { FileExecutionResult } from './file-operation-executor';
 import {
+  ConfirmDocumentDeletionDto,
   DocumentDto,
   DocumentHistoryQueryDto,
   DocumentVersionActionDto,
@@ -67,13 +68,14 @@ import {
   createSupervisorMultipartUploadSource,
 } from './multipart-upload';
 
-function applyUploadExecutionResponse(
+function applyFileExecutionResponse(
   res: Response,
-  result: UploadExecutionResult,
+  result: FileExecutionResult,
+  completedStatus: HttpStatus,
 ): DocumentView | FileOperationView {
   if (result.kind === 'COMPLETED') {
     res.setHeader('X-File-Operation-Id', String(result.operationId));
-    res.status(HttpStatus.CREATED);
+    res.status(completedStatus);
     return result.document;
   }
 
@@ -162,7 +164,7 @@ export class StudentDocumentsController {
       idempotencyKey,
       createMultipartUploadSource(req),
     );
-    return applyUploadExecutionResponse(res, result);
+    return applyFileExecutionResponse(res, result, HttpStatus.CREATED);
   }
 }
 
@@ -250,14 +252,19 @@ export class SupervisorDocumentsController {
       idempotencyKey,
       createSupervisorMultipartUploadSource(req),
     );
-    return applyUploadExecutionResponse(res, result);
+    return applyFileExecutionResponse(res, result, HttpStatus.CREATED);
   }
 }
 
 @ApiTags('documents')
 @ApiCookieAuth('graduate_session')
 @ApiCommonErrorResponses()
-@ApiExtraModels(DocumentDto, ChangeHistoryEntryDto, HistoryStaffActorDto)
+@ApiExtraModels(
+  DocumentDto,
+  FileOperationDto,
+  ChangeHistoryEntryDto,
+  HistoryStaffActorDto,
+)
 @Controller('documents')
 export class DocumentsController {
   constructor(private readonly documents: DocumentsService) {}
@@ -383,6 +390,52 @@ export class DocumentsController {
       id,
       body.expectedVersion,
     );
+  }
+
+  @Post(':id/permanent-delete')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Permanently remove the file of an archived document',
+    description:
+      'Send the target ID again as confirmDocumentId. Retry with the original expectedVersion and Idempotency-Key, or poll file-operations by ID. The returned deletedAt records tombstone finalization.',
+  })
+  @ApiHeader({ name: 'X-CSRF-Token', required: true })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: true,
+    description:
+      'Staff- and deletion-scoped idempotency key (1–128 printable characters)',
+  })
+  @ApiDataResponse(
+    { $ref: getSchemaPath(DocumentDto) },
+    'Deletion committed; identifying tombstone',
+  )
+  @ApiAcceptedResponse({
+    description: 'Deletion is pending or retryable; poll operation status',
+    schema: {
+      type: 'object',
+      required: ['data'],
+      properties: { data: { $ref: getSchemaPath(FileOperationDto) } },
+    },
+  })
+  async permanentlyDelete(
+    @CurrentSession() session: AuthenticatedSession,
+    @Param('id', ParsePositiveIntPipe) id: number,
+    @Headers('idempotency-key')
+    rawIdempotencyKey: string | string[] | undefined,
+    @Body() body: ConfirmDocumentDeletionDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<DocumentView | FileOperationView> {
+    const key = validateIdempotencyKey(
+      Array.isArray(rawIdempotencyKey) ? undefined : rawIdempotencyKey,
+    );
+    const result = await this.documents.permanentlyDeleteDocument(
+      { staffUserId: session.user.id },
+      id,
+      key,
+      body,
+    );
+    return applyFileExecutionResponse(res, result, HttpStatus.OK);
   }
 
   @Get(':id/history')

@@ -16,6 +16,14 @@ import type { AppConfig } from '../config/app-config';
 import { APP_CONFIG } from '../config/app-config.module';
 
 const STORAGE_KEY_PATTERN = /^[0-9a-f]{64}$/;
+const UNLINK_REJECTED_CODES = [
+  'EACCES',
+  'EBUSY',
+  'EISDIR',
+  'ENOTDIR',
+  'EPERM',
+  'EROFS',
+];
 
 export type StorageArea = 'staging' | 'objects';
 
@@ -116,6 +124,45 @@ export class PrivateFileStorage {
     await fsyncDirectory(dir);
   }
 
+  async verifyObjectForDeletion(
+    storageKey: string,
+    expectedByteSize: number,
+    allowMissing = false,
+  ): Promise<void> {
+    const path = this.objectPath(storageKey);
+    await assertRealDirectory(this.objectsDir);
+    const info = await lstat(path).catch((error: unknown) => {
+      if (isErrno(error, 'ENOENT')) return null;
+      throw error;
+    });
+    if (info === null && allowMissing) return;
+    if (!info?.isFile() || info.size !== expectedByteSize) {
+      throw fileStorageIntegrityError();
+    }
+  }
+
+  async unlinkAuthorizedObject(
+    storageKey: string,
+    allowMissing: boolean,
+  ): Promise<void> {
+    try {
+      await unlink(this.objectPath(storageKey));
+    } catch (error: unknown) {
+      if (isErrno(error, 'ENOENT')) {
+        if (!allowMissing) throw fileStorageIntegrityError();
+        return;
+      }
+      if (UNLINK_REJECTED_CODES.some((code) => isErrno(error, code))) {
+        throw fileStorageUnavailableError();
+      }
+      throw error;
+    }
+  }
+
+  flushObjectsDirectory(): Promise<void> {
+    return fsyncDirectory(this.objectsDir);
+  }
+
   async openReadableObject(
     storageKey: string,
     expectedByteSize: number,
@@ -177,6 +224,14 @@ export function fileStorageUnavailableError(): ApiError {
     HttpStatus.SERVICE_UNAVAILABLE,
     ERROR_CODES.FILE_STORAGE_UNAVAILABLE,
     'Document file is temporarily unavailable',
+  );
+}
+
+function fileStorageIntegrityError(): ApiError {
+  return new ApiError(
+    HttpStatus.SERVICE_UNAVAILABLE,
+    ERROR_CODES.FILE_STORAGE_INTEGRITY,
+    'The expected document file could not be verified; storage needs inspection',
   );
 }
 
