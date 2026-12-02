@@ -411,7 +411,13 @@ export class DocumentsService {
         assertDeletableDocument(candidate, expectedVersion);
         await this.storage
           .verifyObjectForDeletion(candidate.storageKey, candidate.byteSize)
-          .catch((error: unknown) => {
+          .catch(async (error: unknown) => {
+            const current = await this.prisma.document.findUnique({
+              where: { id: documentId },
+            });
+            if (!current) throw notFoundError('Document not found');
+            // A different, concurrent command could have authorized that unlink.
+            assertDeletableDocument(current, expectedVersion);
             if (error instanceof ApiError) throw error;
             throw fileStorageUnavailableError();
           });

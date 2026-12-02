@@ -289,6 +289,49 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
     ).toMatchObject({ status: 'COMPLETED', failureCode: null });
   });
 
+  it('replays concurrent requests with the same key without a second deletion', async () => {
+    const { document } = await createArchivedStudentDocument();
+    const command = {
+      confirmDocumentId: document.id,
+      expectedVersion: document.version,
+    };
+    const responses = await Promise.all([
+      documents.permanentlyDeleteDocument(
+        actor,
+        document.id,
+        'same-key',
+        command,
+      ),
+      documents.permanentlyDeleteDocument(
+        actor,
+        document.id,
+        'same-key',
+        command,
+      ),
+    ]);
+    const completed = await documents.permanentlyDeleteDocument(
+      actor,
+      document.id,
+      'same-key',
+      command,
+    );
+    expect(completed.kind).toBe('COMPLETED');
+    if (completed.kind !== 'COMPLETED') throw new Error('Expected completion');
+    for (const response of responses) {
+      if (response.kind === 'COMPLETED') {
+        expect(response).toEqual(completed);
+      } else {
+        expect(response.operation.id).toBe(completed.operationId);
+      }
+    }
+    const history = await documents.getDocumentHistory(document.id, {
+      includeArchived: true,
+    });
+    expect(
+      history.items.filter(({ action }) => action === 'DELETED'),
+    ).toHaveLength(1);
+  });
+
   it.each(['student', 'qualification'] as const)(
     'serializes deletion admission against concurrent %s archive',
     async (parent) => {
