@@ -40,6 +40,7 @@ import {
   GetEnrollmentQueryDto,
   ListEnrollmentsQueryDto,
   ListStudentEnrollmentsQueryDto,
+  UpdateEnrollmentAcademicSupervisorDto,
   UpdateEnrollmentDto,
   UpdateEnrollmentStatusDto,
 } from './dto/enrollments.dto';
@@ -174,6 +175,30 @@ export class EnrollmentsController {
     @Body() body: UpdateEnrollmentStatusDto,
   ): Promise<EnrollmentView> {
     return this.enrollments.changeEnrollmentStatus(
+      { staffUserId: session.user.id },
+      id,
+      body,
+    );
+  }
+
+  @Put(':id/academic-supervisor')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Assign, replace, or clear the academic supervisor of a PROFESSIONAL enrollment',
+  })
+  @ApiHeader({
+    name: 'X-CSRF-Token',
+    required: true,
+    description: 'Active session CSRF token',
+  })
+  @ApiDataResponse({ $ref: getSchemaPath(EnrollmentDto) }, 'Updated enrollment')
+  changeAcademicSupervisor(
+    @CurrentSession() session: AuthenticatedSession,
+    @Param('id', ParsePositiveIntPipe) id: number,
+    @Body() body: UpdateEnrollmentAcademicSupervisorDto,
+  ): Promise<EnrollmentView> {
+    return this.enrollments.changeAcademicSupervisor(
       { staffUserId: session.user.id },
       id,
       body,

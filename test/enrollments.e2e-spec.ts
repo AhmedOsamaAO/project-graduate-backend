@@ -9,11 +9,13 @@ import {
 } from '../src/common/dates/office-calendar';
 import { ERROR_CODES } from '../src/common/errors/error-codes';
 import {
+  AcademicRank,
   DegreeLevel,
   EnrollmentStatus,
   EnrollmentType,
   EquivalencyStatus,
   InstitutionType,
+  SupervisorAffiliation,
 } from '../src/generated/prisma/client';
 import { FIXED_OFFICE } from '../src/reference-data/fixed-office';
 import { provisionAndLogin, type SignedInStaff } from './support/auth-helper';
@@ -41,6 +43,12 @@ interface StudentPayload {
 
 interface CatalogPayload {
   id: number;
+  version: number;
+}
+
+interface SupervisorPayload {
+  id: number;
+  affiliation: SupervisorAffiliation;
   version: number;
 }
 
@@ -804,6 +812,200 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
       .expect(404);
   });
 
+  it('assigns, replaces, and clears professional academic supervisors and enforces correction guard via HTTP', async () => {
+    const internalProf = await postJson<SupervisorPayload>(
+      '/api/v1/supervisors',
+      {
+        fullName: 'Dr. E2E Internal Prof',
+        academicRank: AcademicRank.PROFESSOR,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: operatingDeptA.id,
+      },
+      201,
+    );
+    const internalLecturer = await postJson<SupervisorPayload>(
+      '/api/v1/supervisors',
+      {
+        fullName: 'Dr. E2E Internal Assoc Lecturer',
+        academicRank: AcademicRank.ASSOCIATE_LECTURER,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: operatingDeptB.id,
+      },
+      201,
+    );
+    const externalSup = await postJson<SupervisorPayload>(
+      '/api/v1/supervisors',
+      {
+        fullName: 'Dr. E2E External',
+        academicRank: AcademicRank.PROFESSOR,
+        affiliation: SupervisorAffiliation.EXTERNAL,
+        workplace: 'External E2E University',
+      },
+      201,
+    );
+
+    const profStudent = await createStudent(
+      'E2E Prof Student',
+      '29601011234901',
+    );
+    const profBachelor = await createQualification(profStudent.id, {
+      degreeLevel: DegreeLevel.BACHELOR,
+      equivalencyStatus: EquivalencyStatus.NOT_REQUIRED,
+    });
+    const profEnrollment = await postJson<EnrollmentPayload>(
+      `/api/v1/students/${profStudent.id}/enrollments`,
+      {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: operatingDeptA.id,
+        qualifyingQualificationId: profBachelor.id,
+        officialNumber: 'PROF-E2E-01',
+        enrollmentDate: '2026-10-01',
+      },
+      201,
+    );
+
+    const masterStudent = await createStudent(
+      'E2E Master Student',
+      '29601011234902',
+    );
+    const masterBachelor = await createQualification(masterStudent.id, {
+      degreeLevel: DegreeLevel.BACHELOR,
+      equivalencyStatus: EquivalencyStatus.NOT_REQUIRED,
+    });
+    const masterEnrollment = await postJson<EnrollmentPayload>(
+      `/api/v1/students/${masterStudent.id}/enrollments`,
+      {
+        enrollmentType: EnrollmentType.MASTER,
+        departmentId: operatingDeptA.id,
+        qualifyingQualificationId: masterBachelor.id,
+        officialNumber: 'MSC-E2E-01',
+        enrollmentDate: '2026-10-01',
+      },
+      201,
+    );
+
+    // Assign
+    const assigned = await putJson<EnrollmentPayload>(
+      `/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`,
+      {
+        expectedVersion: profEnrollment.version,
+        supervisorId: internalProf.id,
+      },
+      200,
+    );
+    expect(assigned.academicSupervisorId).toBe(internalProf.id);
+    expect(assigned.version).toBe(2);
+
+    // Correction guard wired through AppModule blocks INTERNAL -> EXTERNAL while assigned
+    const guardConflict = await request(app.getHttpServer())
+      .patch(`/api/v1/supervisors/${internalProf.id}`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({
+        expectedVersion: internalProf.version,
+        affiliation: SupervisorAffiliation.EXTERNAL,
+        workplace: 'Switched External University',
+      })
+      .expect(409);
+    expect(guardConflict.body).toMatchObject({
+      code: ERROR_CODES.SUPERVISOR_CORRECTION_CONFLICT,
+    });
+
+    // Replace
+    const replaced = await putJson<EnrollmentPayload>(
+      `/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`,
+      {
+        expectedVersion: assigned.version,
+        supervisorId: internalLecturer.id,
+      },
+      200,
+    );
+    expect(replaced.academicSupervisorId).toBe(internalLecturer.id);
+    expect(replaced.version).toBe(3);
+
+    // Clear
+    const cleared = await putJson<EnrollmentPayload>(
+      `/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`,
+      {
+        expectedVersion: replaced.version,
+        supervisorId: null,
+      },
+      200,
+    );
+    expect(cleared.academicSupervisorId).toBeNull();
+    expect(cleared.version).toBe(4);
+
+    // Error cases
+    const masterRes = await request(app.getHttpServer())
+      .put(`/api/v1/enrollments/${masterEnrollment.id}/academic-supervisor`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({
+        expectedVersion: masterEnrollment.version,
+        supervisorId: internalProf.id,
+      })
+      .expect(409);
+    expect(masterRes.body).toMatchObject({
+      code: ERROR_CODES.ENROLLMENT_ACADEMIC_SUPERVISOR_TYPE_CONFLICT,
+    });
+
+    const externalRes = await request(app.getHttpServer())
+      .put(`/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({
+        expectedVersion: cleared.version,
+        supervisorId: externalSup.id,
+      })
+      .expect(409);
+    expect(externalRes.body).toMatchObject({
+      code: ERROR_CODES.ACADEMIC_SUPERVISOR_NOT_INTERNAL,
+    });
+
+    const staleRes = await request(app.getHttpServer())
+      .put(`/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({
+        expectedVersion: 1,
+        supervisorId: internalProf.id,
+      })
+      .expect(409);
+    expect(staleRes.body).toMatchObject({
+      code: ERROR_CODES.STALE_VERSION,
+    });
+
+    const missingSupRes = await request(app.getHttpServer())
+      .put(`/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .set('X-CSRF-Token', staffOne.csrfToken)
+      .send({
+        expectedVersion: cleared.version,
+      })
+      .expect(400);
+    expect(missingSupRes.body).toMatchObject({
+      code: ERROR_CODES.VALIDATION_ERROR,
+    });
+
+    const noCsrfRes = await request(app.getHttpServer())
+      .put(`/api/v1/enrollments/${profEnrollment.id}/academic-supervisor`)
+      .set('Origin', staffOne.origin)
+      .set('Cookie', staffOne.sessionCookie)
+      .send({
+        expectedVersion: cleared.version,
+        supervisorId: internalProf.id,
+      })
+      .expect(403);
+    expect(noCsrfRes.body).toMatchObject({
+      code: ERROR_CODES.CSRF_INVALID,
+    });
+  });
+
   it('publishes all enrollment routes and DTO schemas in OpenAPI with error mappings and no delete/archive routes', async () => {
     const response = await request(app.getHttpServer())
       .get('/api/docs-json')
@@ -815,6 +1017,7 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
       ['/api/v1/enrollments', ['get']],
       ['/api/v1/enrollments/{id}', ['get', 'patch']],
       ['/api/v1/enrollments/{id}/status', ['put']],
+      ['/api/v1/enrollments/{id}/academic-supervisor', ['put']],
       ['/api/v1/enrollments/{id}/history', ['get']],
     ] as const) {
       expect(doc.paths[path]).toBeDefined();
@@ -829,6 +1032,10 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
     expect(doc.paths['/api/v1/enrollments/{id}']?.delete).toBeUndefined();
     expect(doc.paths['/api/v1/enrollments/{id}/archive']).toBeUndefined();
     expect(doc.paths['/api/v1/enrollments/{id}/restore']).toBeUndefined();
+
+    expect(
+      doc.components.schemas['UpdateEnrollmentAcademicSupervisorDto'],
+    ).toBeDefined();
 
     const enrollmentSchema = doc.components.schemas['EnrollmentDto'];
     expect(enrollmentSchema).toBeDefined();

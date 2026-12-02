@@ -2,6 +2,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { ChangeHistoryService } from '../../src/change-history/change-history.service';
 import { ApiError } from '../../src/common/errors/api-error';
 import { ERROR_CODES } from '../../src/common/errors/error-codes';
+import { createEnrollmentAcademicSupervisorCorrectionGuard } from '../../src/enrollments/enrollment-academic-supervisor-correction-guard';
 import { createEnrollmentQualificationMutationGuard } from '../../src/enrollments/enrollment-qualification-mutation-guard';
 import { EnrollmentsService } from '../../src/enrollments/enrollments.service';
 import {
@@ -39,7 +40,9 @@ describe('enrollments and qualifying qualification protection (db)', () => {
   let supervisorsService: SupervisorsService;
   let enrollmentsService: EnrollmentsService;
   let mutationGuards: QualificationMutationGuardRegistry;
+  let supervisorCorrectionGuards: SupervisorCorrectionGuardRegistry;
   let unregisterGuard: (() => void) | undefined;
+  let unregisterSupervisorGuard: (() => void) | undefined;
   let currentNow = new Date('2026-11-28T12:00:00.000Z');
   let staffUserId: number;
   let operatingDeptId: number;
@@ -75,10 +78,14 @@ describe('enrollments and qualifying qualification protection (db)', () => {
       mutationGuards,
       { now: () => currentNow },
     );
+    supervisorCorrectionGuards = new SupervisorCorrectionGuardRegistry();
+    unregisterSupervisorGuard = supervisorCorrectionGuards.register(
+      createEnrollmentAcademicSupervisorCorrectionGuard(),
+    );
     supervisorsService = new SupervisorsService(
       prisma as unknown as PrismaService,
       historyService,
-      new SupervisorCorrectionGuardRegistry(),
+      supervisorCorrectionGuards,
       { now: () => currentNow },
     );
     enrollmentsService = new EnrollmentsService(
@@ -129,6 +136,7 @@ describe('enrollments and qualifying qualification protection (db)', () => {
   });
 
   afterAll(async () => {
+    unregisterSupervisorGuard?.();
     unregisterGuard?.();
     await prisma?.$disconnect();
     await database?.drop();
@@ -714,5 +722,248 @@ describe('enrollments and qualifying qualification protection (db)', () => {
         enrollmentDate: '2026-11-30',
       }),
     ).rejects.toMatchObject({ code: ERROR_CODES.VALIDATION_ERROR });
+  });
+
+  it('assigns, replaces, and clears professional academic supervisors, survives deactivation, and enforces the correction guard and stale versions', async () => {
+    const student = await studentsService.createStudent(
+      { staffUserId },
+      { fullName: 'Professional Sup Student', nationalId: '29506061234111' },
+    );
+    const bachelor = await qualificationsService.createQualification(
+      { staffUserId },
+      student.id,
+      {
+        degreeLevel: DegreeLevel.BACHELOR,
+        equivalencyStatus: EquivalencyStatus.NOT_REQUIRED,
+      },
+    );
+
+    const profEnrollment = await enrollmentsService.createEnrollment(
+      { staffUserId },
+      student.id,
+      {
+        enrollmentType: EnrollmentType.PROFESSIONAL,
+        departmentId: operatingDeptId,
+        qualifyingQualificationId: bachelor.id,
+        officialNumber: 'PROF-DB-01',
+        enrollmentDate: '2026-09-01',
+      },
+    );
+
+    const supOne = await supervisorsService.createSupervisor(
+      { staffUserId },
+      {
+        fullName: 'Dr. Internal One',
+        academicRank: AcademicRank.PROFESSOR,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: operatingDeptId,
+      },
+    );
+    const supTwo = await supervisorsService.createSupervisor(
+      { staffUserId },
+      {
+        fullName: 'Dr. Internal Two',
+        academicRank: AcademicRank.ASSOCIATE_LECTURER,
+        affiliation: SupervisorAffiliation.INTERNAL,
+        departmentId: operatingDeptId,
+      },
+    );
+
+    // Assign and replace
+    const assigned = await enrollmentsService.changeAcademicSupervisor(
+      { staffUserId },
+      profEnrollment.id,
+      { expectedVersion: profEnrollment.version, supervisorId: supOne.id },
+    );
+    expect(assigned.academicSupervisorId).toBe(supOne.id);
+    expect(assigned.version).toBe(2);
+
+    // Stale version rejected
+    await expect(
+      enrollmentsService.changeAcademicSupervisor(
+        { staffUserId },
+        profEnrollment.id,
+        { expectedVersion: profEnrollment.version, supervisorId: supTwo.id },
+      ),
+    ).rejects.toMatchObject({ code: ERROR_CODES.STALE_VERSION });
+
+    const replaced = await enrollmentsService.changeAcademicSupervisor(
+      { staffUserId },
+      profEnrollment.id,
+      { expectedVersion: assigned.version, supervisorId: supTwo.id },
+    );
+    expect(replaced.academicSupervisorId).toBe(supTwo.id);
+
+    // Rank correction on assigned supervisor succeeds (any rank allowed)
+    const rankCorrected = await supervisorsService.updateSupervisor(
+      { staffUserId },
+      supTwo.id,
+      {
+        expectedVersion: supTwo.version,
+        academicRank: AcademicRank.LECTURER,
+      },
+    );
+    expect(rankCorrected.academicRank).toBe(AcademicRank.LECTURER);
+
+    // Affiliation correction INTERNAL -> EXTERNAL is blocked by the guard
+    await expect(
+      supervisorsService.updateSupervisor({ staffUserId }, supTwo.id, {
+        expectedVersion: rankCorrected.version,
+        affiliation: SupervisorAffiliation.EXTERNAL,
+        workplace: 'Other University',
+      }),
+    ).rejects.toMatchObject({
+      code: ERROR_CODES.SUPERVISOR_CORRECTION_CONFLICT,
+    });
+    const unchangedSupTwo = await supervisorsService.getSupervisor(supTwo.id);
+    expect(unchangedSupTwo.version).toBe(rankCorrected.version);
+    expect(unchangedSupTwo.affiliation).toBe(SupervisorAffiliation.INTERNAL);
+
+    // Deactivation survival: existing assignment remains intact and enrollment mutations work
+    const deactivatedSupTwo = await supervisorsService.deactivateSupervisor(
+      { staffUserId },
+      supTwo.id,
+      unchangedSupTwo.version,
+    );
+    expect(deactivatedSupTwo.deactivatedAt).not.toBeNull();
+
+    const completed = await enrollmentsService.changeEnrollmentStatus(
+      { staffUserId },
+      profEnrollment.id,
+      {
+        expectedVersion: replaced.version,
+        status: EnrollmentStatus.COMPLETED,
+        completionDate: '2026-11-15',
+      },
+    );
+    expect(completed.academicSupervisorId).toBe(supTwo.id);
+
+    // Ended enrollment requires historicalIntent to clear
+    await expect(
+      enrollmentsService.changeAcademicSupervisor(
+        { staffUserId },
+        profEnrollment.id,
+        { expectedVersion: completed.version, supervisorId: null },
+      ),
+    ).rejects.toMatchObject({ code: ERROR_CODES.ENROLLMENT_ENDED });
+
+    const cleared = await enrollmentsService.changeAcademicSupervisor(
+      { staffUserId },
+      profEnrollment.id,
+      {
+        expectedVersion: completed.version,
+        supervisorId: null,
+        historicalIntent: true,
+      },
+    );
+    expect(cleared.academicSupervisorId).toBeNull();
+
+    // Re-adding the deactivated supervisor is a new appointment and is rejected
+    await expect(
+      enrollmentsService.changeAcademicSupervisor(
+        { staffUserId },
+        profEnrollment.id,
+        {
+          expectedVersion: cleared.version,
+          supervisorId: supTwo.id,
+          historicalIntent: true,
+        },
+      ),
+    ).rejects.toMatchObject({ code: ERROR_CODES.SUPERVISOR_DEACTIVATED });
+
+    // Once cleared, EXTERNAL correction on supTwo succeeds
+    const nowExternal = await supervisorsService.updateSupervisor(
+      { staffUserId },
+      supTwo.id,
+      {
+        expectedVersion: deactivatedSupTwo.version,
+        affiliation: SupervisorAffiliation.EXTERNAL,
+        workplace: 'Other University',
+      },
+    );
+    expect(nowExternal.affiliation).toBe(SupervisorAffiliation.EXTERNAL);
+
+    // Verify history rows recorded for the enrollment
+    const history = await enrollmentsService.getEnrollmentHistory(
+      profEnrollment.id,
+    );
+    expect(history.items.map((item) => item.action)).toEqual([
+      'UPDATED',
+      'STATUS_CHANGED',
+      'UPDATED',
+      'UPDATED',
+      'CREATED',
+    ]);
+    expect(history.items[0].after).toMatchObject({
+      academicSupervisorId: null,
+      historicalIntent: true,
+    });
+  });
+
+  it('serializes racing assignment against INTERNAL->EXTERNAL supervisor correction', async () => {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const student = await studentsService.createStudent(
+        { staffUserId },
+        {
+          fullName: `Race Sup Student ${attempt}`,
+          nationalId: `295070712341${String(attempt).padStart(2, '0')}`,
+        },
+      );
+      const bachelor = await qualificationsService.createQualification(
+        { staffUserId },
+        student.id,
+        {
+          degreeLevel: DegreeLevel.BACHELOR,
+          equivalencyStatus: EquivalencyStatus.NOT_REQUIRED,
+        },
+      );
+      const enrollment = await enrollmentsService.createEnrollment(
+        { staffUserId },
+        student.id,
+        {
+          enrollmentType: EnrollmentType.PROFESSIONAL,
+          departmentId: operatingDeptId,
+          qualifyingQualificationId: bachelor.id,
+          officialNumber: `RACE-SUP-${attempt}`,
+          enrollmentDate: '2026-09-01',
+        },
+      );
+      const supervisor = await supervisorsService.createSupervisor(
+        { staffUserId },
+        {
+          fullName: `Dr. Race Supervisor ${attempt}`,
+          academicRank: AcademicRank.PROFESSOR,
+          affiliation: SupervisorAffiliation.INTERNAL,
+          departmentId: operatingDeptId,
+        },
+      );
+
+      const outcomes = await Promise.allSettled([
+        enrollmentsService.changeAcademicSupervisor(
+          { staffUserId },
+          enrollment.id,
+          { expectedVersion: enrollment.version, supervisorId: supervisor.id },
+        ),
+        supervisorsService.updateSupervisor({ staffUserId }, supervisor.id, {
+          expectedVersion: supervisor.version,
+          affiliation: SupervisorAffiliation.EXTERNAL,
+          workplace: 'External Race University',
+        }),
+      ]);
+
+      expect(outcomes.some((o) => o.status === 'fulfilled')).toBe(true);
+
+      const latestEnrollment = await enrollmentsService.getEnrollment(
+        enrollment.id,
+      );
+      const latestSupervisor = await supervisorsService.getSupervisor(
+        supervisor.id,
+      );
+      // Never leave an EXTERNAL supervisor assigned as an enrollment's academic supervisor
+      expect(
+        latestSupervisor.affiliation === SupervisorAffiliation.EXTERNAL &&
+          latestEnrollment.academicSupervisorId === supervisor.id,
+      ).toBe(false);
+    }
   });
 });

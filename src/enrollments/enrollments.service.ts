@@ -12,6 +12,7 @@ import type { PageQueryDto } from '../common/http/page-query.dto';
 import {
   EnrollmentStatus,
   EnrollmentType,
+  SupervisorAffiliation,
   type Prisma,
   type StudentEnrollment,
 } from '../generated/prisma/client';
@@ -29,9 +30,13 @@ import {
   type SortDirection,
 } from '../students/students.validation';
 import {
+  academicSupervisorNotInternalError,
+  academicSupervisorUnchangedError,
   buildEnrollmentOrderBy,
+  enrollmentAcademicSupervisorNotProfessionalError,
   enrollmentAcademicSupervisorTypeConflictError,
   enrollmentDepartmentNotInOperatingFacultyError,
+  enrollmentEndedError,
   enrollmentQualificationEquivalencyIneligibleError,
   enrollmentQualificationIneligibleLevelError,
   enrollmentQualificationStudentMismatchError,
@@ -42,6 +47,7 @@ import {
   resolveStatusTransitionFields,
   resolveUpdatedLifecycleFields,
   studentActiveEnrollmentExistsError,
+  supervisorDeactivatedError,
   validateEnrollmentDate,
   validateEnrollmentType,
   validateOfficialNumber,
@@ -131,6 +137,12 @@ export interface ChangeEnrollmentStatusInput {
   readonly completionDate?: string | null;
   readonly cancellationDate?: string | null;
   readonly cancellationReason?: string | null;
+}
+
+export interface ChangeAcademicSupervisorInput {
+  readonly expectedVersion: number;
+  readonly supervisorId: number | null;
+  readonly historicalIntent?: boolean;
 }
 
 @Injectable()
@@ -548,6 +560,73 @@ export class EnrollmentsService {
     );
   }
 
+  async changeAcademicSupervisor(
+    actor: StaffActor,
+    id: number,
+    input: ChangeAcademicSupervisorInput,
+  ): Promise<EnrollmentView> {
+    const validId = validatePositiveInt4(id, 'id');
+    const expectedVersion = validatePositiveInt4(
+      input.expectedVersion,
+      'expectedVersion',
+    );
+    if (input.supervisorId === undefined) {
+      throw validationError(
+        'supervisorId',
+        'supervisorId is required (positive integer or null)',
+      );
+    }
+    const supervisorId =
+      input.supervisorId === null
+        ? null
+        : validatePositiveInt4(input.supervisorId, 'supervisorId');
+    const historicalIntent =
+      validateOptionalBooleanField(
+        input.historicalIntent,
+        'historicalIntent',
+      ) ?? false;
+
+    return this.runVersionedMutation(
+      validId,
+      expectedVersion,
+      { supervisorId, historicalIntent },
+      async (tx, before, data) => {
+        if (before.enrollmentType !== EnrollmentType.PROFESSIONAL) {
+          throw enrollmentAcademicSupervisorNotProfessionalError();
+        }
+        if (data.supervisorId === before.academicSupervisorId) {
+          throw academicSupervisorUnchangedError(before.academicSupervisorId);
+        }
+        if (
+          before.status !== EnrollmentStatus.ACTIVE &&
+          !data.historicalIntent
+        ) {
+          throw enrollmentEndedError();
+        }
+        if (data.supervisorId !== null) {
+          await assertAssignableAcademicSupervisorInTx(tx, data.supervisorId);
+        }
+
+        const after = await tx.studentEnrollment.update({
+          where: { id: before.id },
+          data: {
+            academicSupervisorId: data.supervisorId,
+            version: { increment: 1 },
+          },
+        });
+
+        await appendStaffRecordHistory(tx, actor, {
+          recordType: 'STUDENT_ENROLLMENT',
+          recordId: after.id,
+          action: 'UPDATED',
+          before: enrollmentView(before),
+          after: enrollmentHistoryAfter(after, data.historicalIntent),
+        });
+        return enrollmentView(after);
+      },
+    );
+  }
+
   async getEnrollmentHistory(
     id: number,
     query: EnrollmentHistoryQueryInput = {},
@@ -703,6 +782,32 @@ async function assertOperatingDepartmentInTx(
   }
   if (department.facultyId !== FIXED_OFFICE.faculty.id) {
     throw enrollmentDepartmentNotInOperatingFacultyError();
+  }
+}
+
+async function assertAssignableAcademicSupervisorInTx(
+  tx: Prisma.TransactionClient,
+  supervisorId: number,
+): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM supervisor WHERE id = ${supervisorId} FOR SHARE`;
+  const supervisor = await tx.supervisor.findUnique({
+    where: { id: supervisorId },
+    select: {
+      id: true,
+      affiliation: true,
+      deactivatedAt: true,
+    },
+  });
+  if (!supervisor) {
+    throw notFoundError('Supervisor not found');
+  }
+  if (supervisor.affiliation !== SupervisorAffiliation.INTERNAL) {
+    throw academicSupervisorNotInternalError();
+  }
+  // Historical corrections must still satisfy appointment eligibility rules,
+  // so deactivated supervisors cannot be newly appointed even historically.
+  if (supervisor.deactivatedAt !== null) {
+    throw supervisorDeactivatedError();
   }
 }
 

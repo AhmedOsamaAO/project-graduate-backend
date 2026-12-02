@@ -587,6 +587,63 @@ export function enrollmentAcademicSupervisorTypeConflictError(): ApiError {
   );
 }
 
+export function enrollmentAcademicSupervisorNotProfessionalError(): ApiError {
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.ENROLLMENT_ACADEMIC_SUPERVISOR_TYPE_CONFLICT,
+    'Academic supervisors can only be assigned to PROFESSIONAL enrollments',
+  );
+}
+
+export function academicSupervisorUnchangedError(
+  supervisorId: number | null,
+): ApiError {
+  const message =
+    supervisorId === null
+      ? 'Enrollment does not currently have an academic supervisor assigned'
+      : `Enrollment already has academic supervisor ${supervisorId} assigned`;
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.ACADEMIC_SUPERVISOR_UNCHANGED,
+    message,
+  );
+}
+
+export function enrollmentEndedError(): ApiError {
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.ENROLLMENT_ENDED,
+    'Enrollment has ended; genuinely new appointments are not allowed. Submit historicalIntent=true only to correct the historical record.',
+  );
+}
+
+export function academicSupervisorNotInternalError(): ApiError {
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.ACADEMIC_SUPERVISOR_NOT_INTERNAL,
+    'Academic supervisor must be an INTERNAL supervisor',
+  );
+}
+
+export function supervisorDeactivatedError(): ApiError {
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.SUPERVISOR_DEACTIVATED,
+    'Deactivated supervisor cannot receive new appointments',
+  );
+}
+
+export function academicSupervisorCorrectionConflictError(
+  enrollmentIds: readonly number[],
+): ApiError {
+  return new ApiError(
+    HttpStatus.CONFLICT,
+    ERROR_CODES.SUPERVISOR_CORRECTION_CONFLICT,
+    'Supervisor is the current academic supervisor of a PROFESSIONAL enrollment and must remain INTERNAL; clear or replace that appointment first',
+    { enrollmentIds },
+  );
+}
+
 export function qualificationReferencedByEnrollmentError(
   message: string,
 ): ApiError {
