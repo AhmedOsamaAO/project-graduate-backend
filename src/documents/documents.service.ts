@@ -427,7 +427,7 @@ export class DocumentsService {
           expectedVersion,
           undefined,
           async (tx, before, selectedPhotoId) => {
-            assertDeletableDocument(before, expectedVersion);
+            if (before.archivedAt === null) throw documentNotArchivedError();
             if (selectedPhotoId === before.id) {
               throw documentSelectedAsPhotoError(
                 'Clear or replace the selected photo before deleting it',

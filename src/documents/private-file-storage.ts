@@ -141,7 +141,7 @@ export class PrivateFileStorage {
     }
   }
 
-  async unlinkAuthorizedObject(
+  async unlinkObjectForDeletion(
     storageKey: string,
     allowMissing: boolean,
   ): Promise<void> {

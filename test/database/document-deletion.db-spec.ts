@@ -5,7 +5,10 @@ import { join } from 'node:path';
 import { AppModule } from '../../src/app.module';
 import { loadAppConfig } from '../../src/config/app-config';
 import { DocumentsService } from '../../src/documents/documents.service';
-import { FileOperationExecutor } from '../../src/documents/file-operation-executor';
+import {
+  FileOperationExecutor,
+  type FileOperationFaultCutPoint,
+} from '../../src/documents/file-operation-executor';
 import {
   createBufferUploadSource,
   createSupervisorBufferUploadSource,
@@ -18,6 +21,7 @@ import { StudentsService } from '../../src/students/students.service';
 import { SupervisorsService } from '../../src/supervisors/supervisors.service';
 import { buildValidPdf } from '../support/document-fixtures';
 import { spawnCrashWorker } from '../support/spawn-crash-worker';
+import { withAdminClient } from '../support/test-database';
 import {
   createTestEnvironment,
   type TestEnvironment,
@@ -95,7 +99,7 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
   }
 
   async function crashDeletion(
-    cutPoint: string,
+    cutPoint: FileOperationFaultCutPoint,
     id: number,
     version: number,
     key: string,
@@ -119,7 +123,7 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
     'AFTER_DELETE_UNLINK',
     'BEFORE_DELETE_FINALIZE',
     'AFTER_DELETE_FINALIZE',
-  ])(
+  ] as const)(
     'recovers from SIGKILL at %s without duplicating history or losing attribution',
     async (cutPoint) => {
       const { document, student, qualification } =
@@ -393,6 +397,145 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
       }
     },
   );
+
+  it('leaves the original file available when either parent is already archived', async () => {
+    const { document, student, qualification } =
+      await createArchivedStudentDocument();
+    const command = {
+      confirmDocumentId: document.id,
+      expectedVersion: document.version,
+    };
+    const archivedQualification = await qualifications.archiveQualification(
+      actor,
+      qualification.id,
+      qualification.version,
+    );
+    await expect(
+      documents.permanentlyDeleteDocument(
+        actor,
+        document.id,
+        'archive-first',
+        command,
+      ),
+    ).rejects.toMatchObject({ code: 'QUALIFICATION_ARCHIVED' });
+    await qualifications.restoreQualification(
+      actor,
+      qualification.id,
+      archivedQualification.version,
+    );
+    await students.archiveStudent(actor, student.id, student.version);
+    await expect(
+      documents.permanentlyDeleteDocument(
+        actor,
+        document.id,
+        'archive-first',
+        command,
+      ),
+    ).rejects.toMatchObject({ code: 'STUDENT_ARCHIVED' });
+    expect(await readdir(join(env.storage.path, 'objects'))).toHaveLength(1);
+    await expect(
+      documents.getFileOperationByKey(actor, 'DELETE', 'archive-first'),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('allows another executor to finish if the first executor loses its database claim', async () => {
+    const { document, student, qualification } =
+      await createArchivedStudentDocument();
+    const command = {
+      confirmDocumentId: document.id,
+      expectedVersion: document.version,
+    };
+    const storage = app.get(PrivateFileStorage);
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reachedFlush!: () => void;
+    const flushStarted = new Promise<void>((resolve) => {
+      reachedFlush = resolve;
+    });
+    const flush = jest
+      .spyOn(storage, 'flushObjectsDirectory')
+      .mockImplementationOnce(async () => {
+        reachedFlush();
+        await blocked;
+        await storage.flushObjectsDirectory();
+      });
+    const request = documents.permanentlyDeleteDocument(
+      actor,
+      document.id,
+      'lost-claim',
+      command,
+    );
+    let recovery: INestApplicationContext | undefined;
+    try {
+      await Promise.race([
+        flushStarted,
+        request.then(() => {
+          throw new Error('Expected the deletion to reach the flush barrier');
+        }),
+      ]);
+      const pending = await documents.getFileOperationByKey(
+        actor,
+        'DELETE',
+        'lost-claim',
+      );
+      await expect(
+        students.archiveStudent(actor, student.id, student.version),
+      ).rejects.toMatchObject({ code: 'DOCUMENT_DELETE_PENDING' });
+      await expect(
+        qualifications.archiveQualification(
+          actor,
+          qualification.id,
+          qualification.version,
+        ),
+      ).rejects.toMatchObject({ code: 'DOCUMENT_DELETE_PENDING' });
+      // Startup and HTTP requests may both reconcile. Before the connection
+      // loss, even another app startup must leave this live claim untouched.
+      recovery = await NestFactory.createApplicationContext(
+        AppModule.register(loadAppConfig()),
+        {
+          logger: false,
+          abortOnError: false,
+        },
+      );
+      expect(
+        await recovery.get(DocumentsService).getFileOperation(pending.id),
+      ).toMatchObject({ status: 'IN_PROGRESS' });
+      await expect(
+        withAdminClient(env.database.runtimeUrl, async (client) => {
+          const { rows } = await client.query<{ terminated: boolean }>(
+            `SELECT pg_terminate_backend(pid, 5000) AS terminated
+           FROM pg_locks WHERE locktype = 'advisory' AND objid = $1 AND granted
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+            [pending.id],
+          );
+          return rows;
+        }),
+      ).resolves.toEqual([{ terminated: true }]);
+      await recovery.get(FileOperationExecutor).reconcileNow();
+      expect(await documents.getFileOperation(pending.id)).toMatchObject({
+        status: 'COMPLETED',
+        failureCode: null,
+      });
+      release();
+      expect(await request).toMatchObject({
+        kind: 'COMPLETED',
+        operationId: pending.id,
+      });
+      const history = await documents.getDocumentHistory(document.id, {
+        includeArchived: true,
+      });
+      expect(
+        history.items.filter(({ action }) => action === 'DELETED'),
+      ).toHaveLength(1);
+    } finally {
+      release();
+      await request.catch(() => undefined);
+      flush.mockRestore();
+      await recovery?.close();
+    }
+  });
 
   it('keeps a supervisor deletion retryable when directory flush fails after unlink', async () => {
     const supervisor = await app

@@ -9,11 +9,11 @@ COMMENT ON DATABASE graduate_demo IS 'graduate-demo-only';
 Replace `graduate_demo` with your development database name. Set `DATABASE_URL` to its usual restricted runtime login and load the other development settings from `.env.example`.
 
 ```sh
-npm run build
+npm run demo:build
 NODE_ENV=development npm run demo:seed
 ```
 
-The command checks both environment mode and the connected database's owner-set marker. It accepts an otherwise empty database containing the fixed institution and faculty from migrations. If the database already contains any other application records, `--allow-non-empty` must be supplied explicitly:
+The standard application build excludes the demo command. The demo build goes to `dist-demo/`, which is for development only. The command checks both environment mode and the connected database's owner-set marker. It accepts an otherwise empty database containing the fixed institution and faculty from migrations. If the database already contains any other application records, `--allow-non-empty` must be supplied explicitly:
 
 ```sh
 NODE_ENV=development npm run demo:seed -- --allow-non-empty

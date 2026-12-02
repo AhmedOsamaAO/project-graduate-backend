@@ -34,7 +34,7 @@
   - Studio: `npm run prisma:studio`
 - Application startup never runs migrations. Deploy them explicitly with `npm run prisma:deploy`.
 - Build before operator commands: `npm run staff -- create|reset|deactivate ...` and `npm run session:cleanup`. Supply `--operator` attribution, account ID/`--expected-version` for updates, and passwords only by hidden prompt or stdin. See `docs/operator-accounts.md`; no public registration or administrator role exists.
-- Build before `NODE_ENV=development npm run demo:seed`. This requires a database-owner opt-in and refuses a non-empty database unless `--allow-non-empty` is provided; see `docs/synthetic-demo.md`.
+- Run `npm run demo:build` before `NODE_ENV=development npm run demo:seed`. This requires a database-owner opt-in and refuses a non-empty database unless `--allow-non-empty` is provided; see `docs/synthetic-demo.md`.
 - The `start`, `start:dev`, `start:debug`, and `start:prod` scripts set `NODE_ENV` explicitly. Start watch mode with `npm run start:dev`; for production, run `npm run build` before `npm run start:prod`.
 - `npm run lint` is a read-only check; `npm run lint:fix` applies fixes. `npm run format:check` is read-only; `npm run format` writes. Both cover TypeScript under `src/` and `test/` plus `prisma7.config.ts`.
 - `npm run typecheck` covers `src/`, `test/`, and `prisma7.config.ts`; `npm run build` excludes tests and the root Prisma config.

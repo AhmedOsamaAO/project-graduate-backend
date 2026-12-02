@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../src/generated/prisma/client';
+import { spawnCrashWorker } from '../support/spawn-crash-worker';
 import { withAdminClient } from '../support/test-database';
 import { createTestEnvironment } from '../support/test-environment';
 
@@ -105,8 +106,24 @@ it('populates only an opted-in development database and requires consent to appe
       stderr: expect.stringContaining('non-empty') as string,
     });
     expect(await prisma.student.count()).toBe(2);
+    const writer = await prisma.staffUser.findFirstOrThrow();
+    const interruptedKey = 'existing-interrupted-upload';
+    const crash = await spawnCrashWorker({
+      ...process.env,
+      CRASH_CUT_POINT: 'AFTER_STAGING_WRITE',
+      WORKER_STAFF_USER_ID: String(writer.id),
+      WORKER_STUDENT_ID: String(students[0].id),
+      WORKER_IDEMPOTENCY_KEY: interruptedKey,
+    });
+    expect(crash.signal).toBe('SIGKILL');
     await run('development', '--allow-non-empty');
     expect(await prisma.student.count()).toBe(4);
+    expect(
+      await prisma.fileOperation.findFirst({
+        where: { idempotencyKey: interruptedKey },
+      }),
+    ).toMatchObject({ status: 'IN_PROGRESS' });
+    expect(await readdir(join(env.storage.path, 'staging'))).toHaveLength(1);
   } finally {
     await prisma.$disconnect();
     await env.close();

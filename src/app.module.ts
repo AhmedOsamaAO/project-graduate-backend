@@ -14,11 +14,14 @@ import { SupervisorsModule } from './supervisors/supervisors.module';
 
 @Module({})
 export class AppModule {
-  static register(config: AppConfig): DynamicModule {
+  static register(
+    config: AppConfig,
+    { backgroundJobs = true }: { readonly backgroundJobs?: boolean } = {},
+  ): DynamicModule {
     return {
       module: AppModule,
       imports: [
-        AppConfigModule.register(config),
+        AppConfigModule.register(config, backgroundJobs),
         PrismaModule,
         ChangeHistoryModule,
         StaffAccessModule,

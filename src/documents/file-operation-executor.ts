@@ -9,7 +9,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { Client } from 'pg';
+import type { Client } from 'pg';
 import {
   appendStaffRecordHistory,
   type StaffActor,
@@ -17,7 +17,7 @@ import {
 import { ApiError } from '../common/errors/api-error';
 import { ERROR_CODES } from '../common/errors/error-codes';
 import type { AppConfig } from '../config/app-config';
-import { APP_CONFIG } from '../config/app-config.module';
+import { APP_BACKGROUND_JOBS, APP_CONFIG } from '../config/app-config.module';
 import {
   DocumentAvailability,
   FileOperationKind,
@@ -29,6 +29,7 @@ import {
   isDefiniteRollbackDatabaseError,
   isUniqueConstraintError,
 } from '../prisma/prisma-errors';
+import { withPostgresSession } from '../prisma/postgres-session';
 import { PrismaService } from '../prisma/prisma.service';
 import { TransactionRunner } from '../prisma/transaction-runner';
 import { StudentsService } from '../students/students.service';
@@ -138,6 +139,9 @@ export class FileOperationExecutor
     @Optional()
     @Inject(FILE_OPERATION_FAULT_HOOK)
     faultHook?: FileOperationFaultHook,
+    @Optional()
+    @Inject(APP_BACKGROUND_JOBS)
+    private readonly backgroundJobs = true,
   ) {
     this.transactions = new TransactionRunner(prisma);
     this.clock = clock ?? { now: () => new Date() };
@@ -147,6 +151,7 @@ export class FileOperationExecutor
   async onModuleInit(): Promise<void> {
     this.shuttingDown = false;
     await this.storage.ensureDirectories();
+    if (!this.backgroundJobs) return;
     await this.reconcileNow({ includeForeignActive: true });
 
     const intervalMs =
@@ -305,40 +310,47 @@ export class FileOperationExecutor
 
     // A session lock survives transaction boundaries and releases on process
     // death, so neither a lease timeout nor a startup sweep steals live work.
-    const claim = new Client({
-      connectionString: this.config.databaseUrl,
-      connectionTimeoutMillis: 5_000,
-    });
-    claim.on('error', () => {
-      this.logger.warn(
-        `Deletion claim connection lost for operation ${operationId}`,
-      );
-    });
     try {
-      await claim.connect();
-      const result = await claim.query<{ locked: boolean }>(
-        'SELECT pg_try_advisory_lock($1, $2) AS locked',
-        [DOCUMENT_DELETION_LOCK, operationId],
-      );
-      if (result.rows[0].locked) await this.executeClaimedDeletion(operationId);
+      await withPostgresSession(this.config.databaseUrl, async (session) => {
+        const result = await session.query<{ locked: boolean }>(
+          'SELECT pg_try_advisory_lock($1, $2) AS locked',
+          [DOCUMENT_DELETION_LOCK, operationId],
+        );
+        if (!result.rows[0].locked) return;
+
+        // Persist the token on the lock-holding session. Later writes on the
+        // Prisma pool are fenced if another executor takes over after a loss.
+        const token = randomBytes(32).toString('hex');
+        const claimed = await session.query(
+          `UPDATE file_operation SET claim_token = $2, updated_at = now()
+           WHERE id = $1 AND kind = 'DELETE' AND status = 'IN_PROGRESS'`,
+          [operationId, token],
+        );
+        if (claimed.rowCount === 1) {
+          await this.executeClaimedDeletion(session, operationId, token);
+        }
+      });
     } catch {
       this.logger.warn(
         `Could not execute pending deletion operation ${operationId}`,
       );
     } finally {
-      await claim.end().catch(() => undefined);
       this.inFlightIds.delete(operationId);
     }
   }
 
-  private async executeClaimedDeletion(operationId: number): Promise<void> {
+  private async executeClaimedDeletion(
+    session: Client,
+    operationId: number,
+    claimToken: string,
+  ): Promise<void> {
     const operation = await this.prisma.fileOperation.findUniqueOrThrow({
       where: { id: operationId },
       include: { document: true },
     });
     if (
-      operation.kind !== FileOperationKind.DELETE ||
-      operation.status !== FileOperationStatus.IN_PROGRESS
+      operation.status !== FileOperationStatus.IN_PROGRESS ||
+      operation.claimToken !== claimToken
     )
       return;
 
@@ -358,15 +370,15 @@ export class FileOperationExecutor
         document.byteSize,
         unlinkStarted,
       );
-      if (!unlinkStarted) {
-        await this.prisma.fileOperation.update({
-          where: { id: operationId },
-          data: { deleteUnlinkStarted: true },
-        });
-        unlinkStarted = true;
-      }
+      // This write also checks that our lock-holding session is still alive.
+      const marked = await session.query(
+        'UPDATE file_operation SET delete_unlink_started = true, updated_at = now() WHERE id = $1 AND claim_token = $2',
+        [operationId, claimToken],
+      );
+      if (marked.rowCount !== 1) return;
+      unlinkStarted = true;
       try {
-        await this.storage.unlinkAuthorizedObject(
+        await this.storage.unlinkObjectForDeletion(
           storageKey,
           operation.deleteUnlinkStarted,
         );
@@ -382,7 +394,8 @@ export class FileOperationExecutor
       // Flush even if a recovering executor found that the file was absent.
       await this.storage.flushObjectsDirectory();
       await this.triggerCutPoint('BEFORE_DELETE_FINALIZE', operationId);
-      await this.finalizeDeletion(operationId, document.id);
+      await session.query('SELECT 1');
+      await this.finalizeDeletion(operationId, claimToken, document.id);
       await this.triggerCutPoint('AFTER_DELETE_FINALIZE', operationId);
     } catch (error: unknown) {
       const failureCode =
@@ -394,8 +407,13 @@ export class FileOperationExecutor
         `Deletion operation ${operationId} remains pending (${failureCode})`,
       );
       await this.prisma.fileOperation.updateMany({
-        where: { id: operationId, status: FileOperationStatus.IN_PROGRESS },
+        where: {
+          id: operationId,
+          status: FileOperationStatus.IN_PROGRESS,
+          claimToken,
+        },
         data: {
+          claimToken: null,
           deleteUnlinkStarted: unlinkStarted,
           errorStatus: HttpStatus.SERVICE_UNAVAILABLE,
           errorCode: failureCode,
@@ -410,13 +428,18 @@ export class FileOperationExecutor
 
   private async finalizeDeletion(
     operationId: number,
+    claimToken: string,
     documentId: number,
   ): Promise<void> {
     // This timestamp records the tombstone, not the time of the physical unlink.
     const completedAt = this.clock.now();
     await this.transactions.run(completedAt, async (tx, now) => {
       const operation = await lockFileOperation(tx, operationId);
-      if (operation?.status !== FileOperationStatus.IN_PROGRESS) return;
+      if (
+        operation?.status !== FileOperationStatus.IN_PROGRESS ||
+        operation.claimToken !== claimToken
+      )
+        return;
       const before = await tx.document.findUniqueOrThrow({
         where: {
           id: documentId,
@@ -448,6 +471,7 @@ export class FileOperationExecutor
         where: { id: operationId },
         data: {
           status: FileOperationStatus.COMPLETED,
+          claimToken: null,
           completedAt: now,
           errorStatus: null,
           errorCode: null,

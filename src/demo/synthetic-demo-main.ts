@@ -1,14 +1,16 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import { Client } from 'pg';
 import { AppModule } from '../app.module';
 import { loadAppConfig } from '../config/app-config';
 import { loadEnvironment } from '../config/load-environment';
+import { withPostgresSession } from '../prisma/postgres-session';
 import { PrismaService } from '../prisma/prisma.service';
 import { FIXED_OFFICE } from '../reference-data/fixed-office';
 import { populateSyntheticDemo } from './synthetic-demo';
 
 class DemoRefusal extends Error {}
+
+const SYNTHETIC_DEMO_LOCK = 52_026;
 
 async function main(): Promise<void> {
   loadEnvironment();
@@ -21,12 +23,7 @@ async function main(): Promise<void> {
     throw new DemoRefusal('Usage: npm run demo:seed -- [--allow-non-empty]');
   }
   const config = loadAppConfig();
-  const lock = new Client({
-    connectionString: config.databaseUrl,
-    connectionTimeoutMillis: 5_000,
-  });
-  try {
-    await lock.connect();
+  await withPostgresSession(config.databaseUrl, async (lock) => {
     const target = await lock.query<{ opted_in: boolean }>(`
       SELECT shobj_description(oid, 'pg_database') = 'graduate-demo-only' AS opted_in
       FROM pg_database WHERE datname = current_database()
@@ -37,17 +34,17 @@ async function main(): Promise<void> {
       );
     }
     const claim = await lock.query<{ locked: boolean }>(
-      'SELECT pg_try_advisory_lock(52026, 0) AS locked',
+      'SELECT pg_try_advisory_lock($1, 0) AS locked',
+      [SYNTHETIC_DEMO_LOCK],
     );
     if (!claim.rows[0]?.locked) {
       throw new DemoRefusal('A synthetic demo command is already running');
     }
 
-    // Init hooks can reconcile files or sessions; do not run them on refusal.
-    const app = await NestFactory.create(AppModule.register(config), {
-      logger: false,
-      abortOnError: false,
-    });
+    const app = await NestFactory.create(
+      AppModule.register(config, { backgroundJobs: false }),
+      { logger: false, abortOnError: false },
+    );
     const prisma = app.get(PrismaService);
     try {
       if (!allowNonEmpty && (await isNonEmpty(prisma))) {
@@ -65,9 +62,7 @@ async function main(): Promise<void> {
         await prisma.$disconnect();
       }
     }
-  } finally {
-    await lock.end();
-  }
+  });
 }
 
 async function isNonEmpty(prisma: PrismaService): Promise<boolean> {

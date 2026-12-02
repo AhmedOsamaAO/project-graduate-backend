@@ -241,6 +241,7 @@ describe('student documents, selected photo, and file operations (db)', () => {
         'updated_at',
         'completed_at',
         'supervisor_id',
+        'delete_unlink_started',
       ]);
 
       // Reject malformed document rows & cross-student qualification FK
@@ -330,9 +331,18 @@ describe('student documents, selected photo, and file operations (db)', () => {
         ),
       ).rejects.toThrow();
       await admin.query(
-        `INSERT INTO file_operation (kind, status, requested_by_staff_user_id, student_id, document_id, idempotency_key, staging_key, storage_key, updated_at)
-         VALUES ('DELETE', 'IN_PROGRESS', ${staffUserId}, ${studentB.id}, ${docBId}, 'delete-reuse-key-1', NULL, '${validKeyA}', CURRENT_TIMESTAMP)`,
+        `INSERT INTO file_operation (kind, status, requested_by_staff_user_id, student_id, document_id, idempotency_key, request_fingerprint, storage_key, updated_at)
+         VALUES ('DELETE', 'IN_PROGRESS', ${staffUserId}, ${studentB.id}, ${docBId}, 'delete-reuse-key-1', '${'7'.repeat(64)}', '${validKeyA}', CURRENT_TIMESTAMP)`,
       );
+      await expect(
+        admin.query(
+          `INSERT INTO file_operation (kind, status, requested_by_staff_user_id, student_id, document_id, idempotency_key, request_fingerprint, storage_key, updated_at)
+           VALUES ('DELETE', 'IN_PROGRESS', ${staffUserTwoId}, ${studentB.id}, ${docBId}, 'delete-reuse-key-2', '${'8'.repeat(64)}', '${validKeyA}', CURRENT_TIMESTAMP)`,
+        ),
+      ).rejects.toMatchObject({
+        code: '23505',
+        constraint: 'file_operation_delete_document_key',
+      });
 
       // Unique (requested_by_staff_user_id, kind, idempotency_key)
       await expect(

@@ -7,7 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import type { AppConfig } from '../config/app-config';
-import { APP_CONFIG } from '../config/app-config.module';
+import { APP_BACKGROUND_JOBS, APP_CONFIG } from '../config/app-config.module';
 import type { PrismaClient } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { LoginThrottler } from './login-throttler';
@@ -29,11 +29,15 @@ export class SessionCleanupScheduler implements OnModuleInit, OnModuleDestroy {
     private readonly preLoginCsrf: PreLoginCsrfStore,
     private readonly throttler: LoginThrottler,
     @Optional() @Inject(STAFF_AUTH_CLOCK) clock?: Clock,
+    @Optional()
+    @Inject(APP_BACKGROUND_JOBS)
+    private readonly backgroundJobs = true,
   ) {
     this.clock = clock ?? { now: () => new Date() };
   }
 
   onModuleInit(): void {
+    if (!this.backgroundJobs) return;
     this.stopped = false;
     const intervalMs = this.config.sessionCleanupIntervalMinutes * 60_000;
     this.timer = setInterval(() => {
