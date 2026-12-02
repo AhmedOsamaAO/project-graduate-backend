@@ -1,5 +1,11 @@
-import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 import type { Response } from 'supertest';
+import { buildValidPng } from '../../src/demo/synthetic-document-fixtures';
+
+export {
+  buildValidPdf,
+  buildValidPng,
+} from '../../src/demo/synthetic-document-fixtures';
 
 export function captureBinaryBody(
   res: Response,
@@ -11,33 +17,6 @@ export function captureBinaryBody(
   });
   res.once('end', () => callback(null, Buffer.concat(chunks)));
   res.once('error', (err: Error) => callback(err, Buffer.alloc(0)));
-}
-
-function pngChunk(type: string, data: Buffer): Buffer {
-  const typeBuf = Buffer.from(type, 'ascii');
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])) >>> 0, 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
-
-export function buildValidPng(): Buffer {
-  const signature = Buffer.from([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  ]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(1, 0);
-  ihdr.writeUInt32BE(1, 4);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  const idat = deflateSync(Buffer.from([0, 255, 0, 0]));
-  return Buffer.concat([
-    signature,
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
 }
 
 export function buildCorruptPng(): Buffer {
@@ -71,20 +50,6 @@ export function buildValidJpeg(): Buffer {
 export function buildCorruptJpeg(): Buffer {
   // Missing SOF/SOS and EOI trailer
   return Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00]);
-}
-
-export function buildValidPdf(note = 'Graduate Archive PDF'): Buffer {
-  const parts = [
-    '%PDF-1.4\n',
-    `% ${note}\n`,
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n',
-  ];
-  const xrefOffset = Buffer.byteLength(parts.join(''), 'ascii');
-  const xref =
-    'xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n';
-  const trailer = `trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
-  return Buffer.from(parts.join('') + xref + trailer, 'ascii');
 }
 
 export interface ZipEntryFixture {

@@ -17,6 +17,7 @@ import {
   FILE_OPERATION_FAULT_HOOK,
   FileOperationExecutor,
 } from './file-operation-executor';
+import { PendingDocumentDeletionGuard } from './pending-document-deletion.guard';
 import { PrivateFileStorage } from './private-file-storage';
 
 @Module({
@@ -36,6 +37,7 @@ import { PrivateFileStorage } from './private-file-storage';
     PrivateFileStorage,
     DocumentArchiveGuardRegistry,
     SelectedPhotoDocumentArchiveGuard,
+    PendingDocumentDeletionGuard,
     FileOperationExecutor,
     DocumentsService,
   ],

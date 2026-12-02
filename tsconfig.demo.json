@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/demo/synthetic-demo-main.ts"],
+  "compilerOptions": {
+    "incremental": false,
+    "rootDir": "./src",
+    "outDir": "./dist-demo"
+  }
+}

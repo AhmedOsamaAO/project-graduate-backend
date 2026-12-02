@@ -168,6 +168,11 @@ export class DocumentVersionActionDto {
   expectedVersion!: number;
 }
 
+export class ConfirmDocumentDeletionDto extends DocumentVersionActionDto {
+  @PositiveInt4Field(1)
+  confirmDocumentId!: number;
+}
+
 export class LookupFileOperationByKeyQueryDto {
   @ApiPropertyOptional({
     enum: FileOperationKind,
@@ -237,6 +242,8 @@ export class DocumentDto {
   @ApiProperty({
     type: String,
     format: 'date-time',
+    description:
+      'When the deletion tombstone was finalized, including during recovery.',
     nullable: true,
     example: null,
   })

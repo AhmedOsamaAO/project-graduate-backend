@@ -638,6 +638,7 @@ describe('DocumentsService', () => {
       executorId: 'worker',
       claimToken: null,
       leaseExpiresAt: null,
+      deleteUnlinkStarted: false,
       errorStatus: null,
       errorCode: null,
       errorMessage: null,

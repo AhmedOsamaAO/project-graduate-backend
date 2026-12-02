@@ -1,5 +1,6 @@
 # compiled output
 /dist
+/dist-demo
 /node_modules
 /build
 /src/metadata.ts

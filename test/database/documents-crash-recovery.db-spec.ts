@@ -1,6 +1,5 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import type { INestApplication } from '@nestjs/common';
-import { spawn } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import request from 'supertest';
@@ -29,46 +28,11 @@ import {
   type SignedInStaff,
 } from '../support/auth-helper';
 import { buildValidPdf, captureBinaryBody } from '../support/document-fixtures';
+import { spawnCrashWorker } from '../support/spawn-crash-worker';
 import {
   createTestEnvironment,
   type TestEnvironment,
 } from '../support/test-environment';
-
-interface WorkerExitResult {
-  readonly code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly output: string;
-}
-
-function spawnCrashWorker(env: NodeJS.ProcessEnv): Promise<WorkerExitResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [
-        '-r',
-        './test/support/ts-node-prisma-loader.cjs',
-        'test/support/crash-upload-worker.ts',
-      ],
-      {
-        cwd: process.cwd(),
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      },
-    );
-
-    let output = '';
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      output += chunk;
-    });
-    child.stderr?.on('data', (chunk: string) => {
-      output += chunk;
-    });
-    child.once('error', reject);
-    child.once('close', (code, signal) => resolve({ code, signal, output }));
-  });
-}
 
 async function loginExistingStaff<T extends App>(
   app: INestApplication<T>,
