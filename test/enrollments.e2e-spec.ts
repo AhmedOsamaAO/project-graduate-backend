@@ -27,12 +27,14 @@ import {
 
 interface OpenApiOperation {
   responses?: Record<string, unknown>;
+  security?: Record<string, string[]>[];
 }
 
 interface OpenApiDocument {
   paths: Record<string, Record<string, OpenApiOperation>>;
   components: {
     schemas: Record<string, { properties?: Record<string, unknown> }>;
+    securitySchemes?: Record<string, unknown>;
   };
 }
 
@@ -297,17 +299,23 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
     });
     const resource = `/api/v1/theses/${thesis.id}`;
     await patchJson(resource, { expectedVersion: 1, enrollmentId: 999 }, 400);
+    const correctedTitle = `${'A'.repeat(499)}𝛼`;
     const corrected = await patchJson<ThesisView>(resource, {
       expectedVersion: 1,
-      titleEn: 'Corrected title',
+      titleEn: correctedTitle,
     });
-    expect(corrected).toMatchObject({ titleEn: 'Corrected title', version: 2 });
+    expect(corrected).toMatchObject({ titleEn: correctedTitle, version: 2 });
     const replaced = await putJson<ThesisView>(`${resource}/team`, {
       expectedVersion: 2,
       team: [...team, { supervisorId: assistant.id, role: 'CO_SUPERVISOR' }],
     });
     expect(replaced.team).toHaveLength(2);
     await putJson(`${resource}/team`, { team }, 400);
+    await putJson(
+      `${resource}/team`,
+      { expectedVersion: 2, team: [{ ...team[0], role: 'CO_SUPERVISOR' }] },
+      400,
+    );
     await putJson(`${resource}/team`, { expectedVersion: 2, team }, 409);
     const withdrawn = await postJson<ThesisView>(
       `${resource}/withdraw`,
@@ -366,7 +374,7 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
     const docs = await request(app.getHttpServer())
       .get('/api/docs-json')
       .expect(200);
-    const { paths } = docs.body as OpenApiDocument;
+    const { paths, components } = docs.body as OpenApiDocument;
     for (const [route, methods] of [
       ['/api/v1/enrollments/{enrollmentId}/theses', ['get', 'post']],
       ['/api/v1/theses/{id}', ['get', 'patch']],
@@ -374,9 +382,24 @@ describe('enrollments and qualifying qualification protection HTTP API (e2e)', (
       ['/api/v1/theses/{id}/withdraw', ['post']],
       ['/api/v1/theses/{id}/history', ['get']],
     ] as const) {
-      for (const method of methods)
+      for (const method of methods) {
         expect(paths[route][method].responses).toHaveProperty('409');
+        expect(paths[route][method].security).toEqual([{ cookie: [] }]);
+      }
     }
+    expect(components.securitySchemes?.cookie).toMatchObject({
+      in: 'cookie',
+      name: 'graduate_session',
+    });
+    expect(
+      paths['/api/v1/enrollments/{enrollmentId}/theses'].post.responses?.[
+        '409'
+      ],
+    ).toMatchObject({
+      description: expect.stringContaining(
+        'THESIS_ALREADY_REGISTERED',
+      ) as string,
+    });
   });
 
   it('requires authentication and valid CSRF/Origin for enrollment routes', async () => {

@@ -28,6 +28,7 @@ import {
   PositiveInt4Field,
   TrimString,
 } from '../../students/dto/dto-decorators';
+import { THESIS_TITLE_MAX_LENGTH } from '../thesis-title';
 
 export class ThesisTeamMemberDto {
   @PositiveInt4Field(1)
@@ -38,21 +39,22 @@ export class ThesisTeamMemberDto {
   role!: SupervisorRole;
 }
 
+function ThesisTitleField(example: string) {
+  return applyDecorators(
+    ApiProperty({ maxLength: THESIS_TITLE_MAX_LENGTH, example }),
+    TrimString(),
+    IsString(),
+    IsNotEmpty(),
+    NoControlChars(),
+    MaxLength(THESIS_TITLE_MAX_LENGTH),
+  );
+}
+
 class ThesisDetailsDto {
-  @ApiProperty({ maxLength: 500, example: 'عنوان الرسالة' })
-  @TrimString()
-  @IsString()
-  @IsNotEmpty()
-  @NoControlChars()
-  @MaxLength(500)
+  @ThesisTitleField('عنوان الرسالة')
   titleAr!: string;
 
-  @ApiProperty({ maxLength: 500, example: 'Thesis title' })
-  @TrimString()
-  @IsString()
-  @IsNotEmpty()
-  @NoControlChars()
-  @MaxLength(500)
+  @ThesisTitleField('Thesis title')
   titleEn!: string;
 
   @ApiProperty({

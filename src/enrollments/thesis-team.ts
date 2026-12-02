@@ -44,7 +44,17 @@ export function validateTeam(team: TeamMember[]): TeamMember[] {
   ) {
     throw validationError('team', 'A supervisor cannot appear twice on a team');
   }
+  assertExactlyOneMain(members);
   return members;
+}
+
+export function assertExactlyOneMain(team: TeamMember[]) {
+  if (team.filter((member) => member.role === 'MAIN').length !== 1) {
+    throw validationError(
+      'team',
+      'A team requires exactly one main supervisor',
+    );
+  }
 }
 
 export function assertTeamFitsEnrollment(type: EnrollmentType, size: number) {

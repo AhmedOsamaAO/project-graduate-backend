@@ -1,9 +1,4 @@
-import {
-  HttpStatus,
-  Injectable,
-  type OnModuleDestroy,
-  type OnModuleInit,
-} from '@nestjs/common';
+import { HttpStatus, Injectable, type OnModuleInit } from '@nestjs/common';
 import { ApiError } from '../common/errors/api-error';
 import { ERROR_CODES } from '../common/errors/error-codes';
 import type { Prisma } from '../generated/prisma/client';
@@ -16,16 +11,13 @@ import { canLeadThesis } from './thesis-team';
 
 @Injectable()
 export class ThesisSupervisorCorrectionGuard
-  implements SupervisorCorrectionGuard, OnModuleInit, OnModuleDestroy
+  implements SupervisorCorrectionGuard, OnModuleInit
 {
   readonly name = 'thesis-supervisor';
-  private unregister?: () => void;
   constructor(private readonly registry: SupervisorCorrectionGuardRegistry) {}
   onModuleInit() {
-    this.unregister = this.registry.register(this);
-  }
-  onModuleDestroy() {
-    this.unregister?.();
+    // The registry is application-scoped. Keep this registered while Nest drains requests.
+    this.registry.register(this);
   }
 
   async assertCanCorrect(
@@ -46,14 +38,12 @@ export class ThesisSupervisorCorrectionGuard
     const membership = await tx.thesisSupervisor.findFirst({
       where: { supervisorId, role: becomingExternal ? undefined : 'MAIN' },
       select: { thesisId: true },
-      orderBy: { thesisId: 'asc' },
     });
     if (membership)
       throw new ApiError(
         HttpStatus.CONFLICT,
         ERROR_CODES.SUPERVISOR_CORRECTION_CONFLICT,
         'Correct the incompatible thesis appointment before changing this supervisor’s rank or affiliation',
-        { thesisId: membership.thesisId },
       );
   }
 }

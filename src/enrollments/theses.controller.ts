@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiCookieAuth,
+  ApiConflictResponse,
   ApiExtraModels,
   ApiHeader,
   ApiOperation,
@@ -18,10 +19,12 @@ import {
   getSchemaPath,
 } from '@nestjs/swagger';
 import { ChangeHistoryEntryDto } from '../change-history/dto/change-history.dto';
+import { ERROR_CODES, type ErrorCode } from '../common/errors/error-codes';
 import {
   ApiCommonErrorResponses,
   ApiCreatedDataResponse,
   ApiDataResponse,
+  ApiErrorDto,
   ApiPageResponse,
 } from '../common/http/api-response.decorators';
 import { ParsePositiveIntPipe } from '../common/http/parse-positive-int.pipe';
@@ -45,9 +48,27 @@ const csrfHeader = {
   required: true,
   description: 'Active session CSRF token',
 };
+const enrollmentConflicts = [
+  ERROR_CODES.STUDENT_ARCHIVED,
+  ERROR_CODES.ENROLLMENT_ENDED,
+  ERROR_CODES.RETRYABLE_CONFLICT,
+] as const;
+const teamConflicts = [
+  ERROR_CODES.THESIS_ENROLLMENT_INELIGIBLE,
+  ERROR_CODES.THESIS_TEAM_SIZE,
+  ERROR_CODES.THESIS_SUPERVISOR_INELIGIBLE,
+  ERROR_CODES.SUPERVISOR_DEACTIVATED,
+] as const;
+
+function ApiThesisConflicts(...codes: ErrorCode[]) {
+  return ApiConflictResponse({
+    description: `Possible error codes: ${codes.join(', ')}.`,
+    type: ApiErrorDto,
+  });
+}
 
 @ApiTags('theses')
-@ApiCookieAuth('graduate_session')
+@ApiCookieAuth()
 @ApiCommonErrorResponses()
 @ApiExtraModels(ThesisDto)
 @Controller('enrollments/:enrollmentId/theses')
@@ -59,6 +80,12 @@ export class EnrollmentThesesController {
     summary: 'Register a thesis and its complete supervision team',
   })
   @ApiHeader(csrfHeader)
+  @ApiThesisConflicts(
+    ...enrollmentConflicts,
+    ...teamConflicts,
+    ERROR_CODES.THESIS_ALREADY_REGISTERED,
+    ERROR_CODES.THESIS_REGISTRATION_DATE_CONFLICT,
+  )
   @ApiCreatedDataResponse(thesisSchema, 'Registered thesis')
   register(
     @Param('enrollmentId', ParsePositiveIntPipe) id: number,
@@ -80,7 +107,7 @@ export class EnrollmentThesesController {
 }
 
 @ApiTags('theses')
-@ApiCookieAuth('graduate_session')
+@ApiCookieAuth()
 @ApiCommonErrorResponses()
 @ApiExtraModels(ThesisDto, ChangeHistoryEntryDto)
 @Controller('theses')
@@ -102,6 +129,12 @@ export class ThesesController {
   @Patch(':id')
   @ApiOperation({ summary: 'Correct thesis titles or registration date' })
   @ApiHeader(csrfHeader)
+  @ApiThesisConflicts(
+    ...enrollmentConflicts,
+    ERROR_CODES.STALE_VERSION,
+    ERROR_CODES.THESIS_WITHDRAWN,
+    ERROR_CODES.THESIS_REGISTRATION_DATE_CONFLICT,
+  )
   @ApiDataResponse(thesisSchema)
   correct(
     @Param('id', ParsePositiveIntPipe) id: number,
@@ -114,6 +147,12 @@ export class ThesesController {
   @Put(':id/team')
   @ApiOperation({ summary: 'Replace the entire supervision team atomically' })
   @ApiHeader(csrfHeader)
+  @ApiThesisConflicts(
+    ...enrollmentConflicts,
+    ...teamConflicts,
+    ERROR_CODES.STALE_VERSION,
+    ERROR_CODES.THESIS_WITHDRAWN,
+  )
   @ApiDataResponse(thesisSchema)
   replaceTeam(
     @Param('id', ParsePositiveIntPipe) id: number,
@@ -129,6 +168,11 @@ export class ThesesController {
     summary: 'Withdraw the thesis, retaining its record and supervision team',
   })
   @ApiHeader(csrfHeader)
+  @ApiThesisConflicts(
+    ...enrollmentConflicts,
+    ERROR_CODES.STALE_VERSION,
+    ERROR_CODES.THESIS_ALREADY_WITHDRAWN,
+  )
   @ApiDataResponse(thesisSchema)
   withdraw(
     @Param('id', ParsePositiveIntPipe) id: number,

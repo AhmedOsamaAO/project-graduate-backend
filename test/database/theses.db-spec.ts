@@ -98,13 +98,16 @@ describe('thesis registration and supervision (PostgreSQL)', () => {
 
   it('commits only one competing registration and one complete team per expected version', async () => {
     const owner = await enrollment();
-    const [a, b, c] = await Promise.all([
+    const [originalLead, firstCandidate, secondCandidate] = await Promise.all([
       professor(),
       professor(),
       professor(),
     ]);
     const register = () =>
-      theses.register(actor, owner.id, { ...titles, team: [main(a)] });
+      theses.register(actor, owner.id, {
+        ...titles,
+        team: [main(originalLead)],
+      });
     const creations = await Promise.allSettled([register(), register()]);
     expect(creations.filter((r) => r.status === 'rejected')).toMatchObject([
       { reason: { code: 'THESIS_ALREADY_REGISTERED' } },
@@ -113,9 +116,12 @@ describe('thesis registration and supervision (PostgreSQL)', () => {
     const edit = (id: number) =>
       theses.replaceTeam(actor, thesis.id, {
         expectedVersion: 1,
-        team: [main(id), co(a)],
+        team: [main(id), co(originalLead)],
       });
-    const edits = await Promise.allSettled([edit(b), edit(c)]);
+    const edits = await Promise.allSettled([
+      edit(firstCandidate),
+      edit(secondCandidate),
+    ]);
     expect(edits.filter((r) => r.status === 'rejected')).toMatchObject([
       { reason: { code: 'STALE_VERSION' } },
     ]);
@@ -126,7 +132,7 @@ describe('thesis registration and supervision (PostgreSQL)', () => {
     const history = await theses.history(thesis.id);
     expect(history.total).toBe(2);
     expect(history.items[0]).toMatchObject({
-      before: { team: [main(a)] },
+      before: { team: [main(originalLead)] },
       after: { team: winner.team },
       staffUser: { id: actor.staffUserId },
     });
@@ -294,41 +300,41 @@ describe('thesis registration and supervision (PostgreSQL)', () => {
 
   it('retains deactivated members only in their existing roles, and rolls failed edits back with their history', async () => {
     const owner = await enrollment();
-    const [a, b, c, d] = await Promise.all([
-      professor(),
-      professor(),
-      professor(),
-      professor(),
-    ]);
-    const team = [main(a), co(b)];
+    const [lead, retainedCoSupervisor, extraCoSupervisor, alternateLead] =
+      await Promise.all([professor(), professor(), professor(), professor()]);
+    const team = [main(lead), co(retainedCoSupervisor)];
     const thesis = await theses.register(actor, owner.id, { ...titles, team });
     const supervisors = app.get(SupervisorsService);
     await expect(
-      supervisors.updateSupervisor(actor, b, {
+      supervisors.updateSupervisor(actor, retainedCoSupervisor, {
         expectedVersion: 1,
         affiliation: 'EXTERNAL',
         workplace: 'Other faculty',
       }),
     ).rejects.toMatchObject({ code: 'SUPERVISOR_CORRECTION_CONFLICT' });
-    await supervisors.deactivateSupervisor(actor, b, 1);
+    await supervisors.deactivateSupervisor(actor, retainedCoSupervisor, 1);
     const edit = (expectedVersion: number, members: typeof thesis.team) =>
       theses.replaceTeam(actor, thesis.id, { expectedVersion, team: members });
-    await expect(edit(1, [main(b), co(a)])).rejects.toMatchObject({
+    await expect(
+      edit(1, [main(retainedCoSupervisor), co(lead)]),
+    ).rejects.toMatchObject({
       code: 'SUPERVISOR_DEACTIVATED',
     });
-    await expect(edit(1, [...team, co(c), co(d)])).rejects.toMatchObject({
+    await expect(
+      edit(1, [...team, co(extraCoSupervisor), co(alternateLead)]),
+    ).rejects.toMatchObject({
       code: 'THESIS_TEAM_SIZE',
     });
-    const retained = await edit(1, [...team, co(c)]);
+    const retained = await edit(1, [...team, co(extraCoSupervisor)]);
     await expect(
       theses.replaceTeam({ staffUserId: 2147483647 }, thesis.id, {
         expectedVersion: 2,
-        team: [main(d)],
+        team: [main(alternateLead)],
       }),
     ).rejects.toThrow();
     expect(await theses.get(thesis.id)).toEqual(retained);
     expect((await theses.history(thesis.id)).total).toBe(2);
-    await edit(2, [main(a)]);
+    await edit(2, [main(lead)]);
     await expect(edit(3, team)).rejects.toMatchObject({
       code: 'SUPERVISOR_DEACTIVATED',
     });

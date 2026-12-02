@@ -21,7 +21,6 @@ import {
   notFoundError,
   validateOptionalOfficeDate,
   validatePositiveInt4,
-  validateTrimmedPrintableText,
   validationError,
 } from '../students/students.validation';
 import { ENROLLMENTS_CLOCK, type EnrollmentClock } from './enrollments.service';
@@ -32,10 +31,12 @@ import {
 import { assertThesisDateInEnrollment } from './thesis-enrollment';
 import {
   assertAppointmentEligible,
+  assertExactlyOneMain,
   assertTeamFitsEnrollment,
   validateTeam,
   type TeamMember,
 } from './thesis-team';
+import { validateThesisTitle } from './thesis-title';
 import { thesisView } from './theses.views';
 
 interface ThesisFields {
@@ -82,8 +83,8 @@ export class ThesesService {
   ) {
     validatePositiveInt4(enrollmentId, 'enrollmentId');
     const command = {
-      titleAr: validateTrimmedPrintableText(input.titleAr, 'titleAr', 500),
-      titleEn: validateTrimmedPrintableText(input.titleEn, 'titleEn', 500),
+      titleAr: validateThesisTitle(input.titleAr, 'titleAr'),
+      titleEn: validateThesisTitle(input.titleEn, 'titleEn'),
       registrationDate: this.registrationDate(input.registrationDate),
       team: validateTeam(input.team),
       historicalIntent: validateOptionalBooleanField(
@@ -93,8 +94,7 @@ export class ThesesService {
     };
     return this.transactions.run(command, async (tx, data) => {
       const enrollment = await this.mutableEnrollment(tx, enrollmentId);
-      if (enrollment.status !== 'ACTIVE' && !data.historicalIntent)
-        throw enrollmentEndedError();
+      assertHistoricalIntentIfEnded(enrollment.status, data.historicalIntent);
       assertThesisDateInEnrollment(data.registrationDate, enrollment);
       await assertTeamInTx(tx, enrollment, data.team, []);
       let created: ThesisWithTeam;
@@ -169,11 +169,11 @@ export class ThesesService {
       titleAr:
         titleAr === undefined
           ? undefined
-          : validateTrimmedPrintableText(titleAr, 'titleAr', 500),
+          : validateThesisTitle(titleAr, 'titleAr'),
       titleEn:
         titleEn === undefined
           ? undefined
-          : validateTrimmedPrintableText(titleEn, 'titleEn', 500),
+          : validateThesisTitle(titleEn, 'titleEn'),
       registrationDate:
         registrationDate === undefined
           ? undefined
@@ -336,8 +336,10 @@ export class ThesesService {
             ERROR_CODES.STALE_VERSION,
             'Thesis has changed; refresh and retry with its current version',
           );
-        if (enrollment.status !== 'ACTIVE' && !command.historicalIntent)
-          throw enrollmentEndedError();
+        assertHistoricalIntentIfEnded(
+          enrollment.status,
+          command.historicalIntent,
+        );
         if (
           action === 'UPDATED' &&
           before.withdrawnAt &&
@@ -379,6 +381,13 @@ function visibleEnrollment(
     : { student: { archivedAt: null } };
 }
 
+function assertHistoricalIntentIfEnded(
+  status: StudentEnrollment['status'],
+  historicalIntent?: boolean,
+) {
+  if (status !== 'ACTIVE' && !historicalIntent) throw enrollmentEndedError();
+}
+
 async function assertTeamInTx(
   tx: Prisma.TransactionClient,
   enrollment: StudentEnrollment,
@@ -386,12 +395,7 @@ async function assertTeamInTx(
   current: TeamMember[],
 ) {
   assertTeamFitsEnrollment(enrollment.enrollmentType, team.length);
-  if (team.filter((member) => member.role === 'MAIN').length !== 1) {
-    throw validationError(
-      'team',
-      'A team requires exactly one main supervisor',
-    );
-  }
+  assertExactlyOneMain(team);
   const ids = team.map((member) => member.supervisorId);
   const supervisors = await tx.supervisor.findMany({
     where: { id: { in: ids } },
