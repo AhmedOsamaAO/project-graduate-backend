@@ -35,6 +35,6 @@ void main().catch((error: unknown) => {
     error instanceof SmokeCheckError || error instanceof ConfigurationError
       ? error.message
       : 'Check runtime configuration and database availability';
-  process.stderr.write(`Runtime smoke failed: ${message}\n`);
+  process.stderr.write(`Smoke failed: ${message}\n`);
   process.exitCode = 1;
 });

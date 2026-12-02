@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { withPostgresSession } from '../prisma/postgres-session';
 import { SmokeCheckError } from './runtime-smoke';
 
-export async function assertSameSmokeDatabase(
+async function assertSameSmokeDatabase(
   migrationUrl: string,
   runtimeUrl: string,
 ): Promise<void> {

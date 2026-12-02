@@ -37,9 +37,16 @@ function expectError(
 async function restoredConfiguration() {
   const databaseUrl = process.env.REHEARSAL_DATABASE_URL ?? '';
   const storage = process.env.REHEARSAL_STORAGE_ROOT ?? '';
-  const url = URL.parse(databaseUrl);
+  const invalidTarget = new Error(
+    'Restored verification requires the isolated database, login and storage described in docs/operations-runbook.md',
+  );
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw invalidTarget;
+  }
   if (
-    !url ||
     !['postgres:', 'postgresql:'].includes(url.protocol) ||
     !['127.0.0.1', '[::1]'].includes(url.hostname) ||
     !url.port ||
@@ -50,9 +57,7 @@ async function restoredConfiguration() {
     !isAbsolute(storage) ||
     basename(await realpath(storage)) !== 'graduate-rehearsal-storage'
   ) {
-    throw new Error(
-      'Restored verification requires the isolated database, login and storage described in docs/operations-runbook.md',
-    );
+    throw invalidTarget;
   }
   const marked = await withPostgresSession(databaseUrl, async (client) => {
     const { rows } = await client.query<{ marked: boolean }>(`
@@ -308,6 +313,7 @@ it('completes the postgraduate record path and reads the persisted record after 
     }).expect(200);
 
     await app.close();
+    app = undefined;
     app = (await createApplication({ config })) as INestApplication<App>;
     server = request(app.getHttpServer());
     await get(`/enrollments/${master.id}`)
