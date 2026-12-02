@@ -202,14 +202,12 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
       const history = await documents.getDocumentHistory(document.id, {
         includeArchived: true,
       });
-      expect(
-        history.items.filter(({ action }) => action === 'DELETED'),
-      ).toEqual([
-        expect.objectContaining({
-          actorKind: 'STAFF',
-          staffUser: expect.objectContaining({ id: actor.staffUserId }),
-        }),
-      ]);
+      const deletions = history.items.filter(
+        ({ action }) => action === 'DELETED',
+      );
+      expect(deletions).toHaveLength(1);
+      expect(deletions[0].actorKind).toBe('STAFF');
+      expect(deletions[0].staffUser?.id).toBe(actor.staffUserId);
       expect(await students.getStudent(student.id)).toEqual(student);
       expect(await qualifications.getQualification(qualification.id)).toEqual(
         qualification,
@@ -303,12 +301,12 @@ describe('permanent document deletion on PostgreSQL and private storage', () => 
         release = resolve;
       });
       const storage = app.get(PrivateFileStorage);
-      const flush = storage.flushObjectsDirectory.bind(storage);
       const spy = jest
         .spyOn(storage, 'flushObjectsDirectory')
         .mockImplementationOnce(async () => {
           await blocked;
-          await flush();
+          spy.mockRestore();
+          await storage.flushObjectsDirectory();
         });
       try {
         const deletion = documents.permanentlyDeleteDocument(

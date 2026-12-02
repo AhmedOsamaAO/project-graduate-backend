@@ -68,46 +68,28 @@ it('populates only an opted-in development database and requires consent to appe
           student.nationalId.startsWith('0000'),
       ),
     ).toBe(true);
-    expect(students).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          selectedPhotoDocument: expect.objectContaining({
-            mimeType: 'image/png',
-          }),
-          qualifications: [
-            expect.objectContaining({
-              equivalencyStatus: 'APPROVED',
-              documents: [
-                expect.objectContaining({ mimeType: 'application/pdf' }),
-              ],
-            }),
-          ],
-          enrollments: [
-            expect.objectContaining({
-              enrollmentType: 'MASTER',
-              theses: [
-                expect.objectContaining({
-                  team: expect.arrayContaining([
-                    expect.objectContaining({ role: 'MAIN' }),
-                    expect.objectContaining({ role: 'CO_SUPERVISOR' }),
-                  ]),
-                }),
-              ],
-            }),
-          ],
-        }),
-        expect.objectContaining({
-          enrollments: [
-            expect.objectContaining({
-              enrollmentType: 'PROFESSIONAL',
-              academicSupervisor: expect.objectContaining({
-                affiliation: 'INTERNAL',
-              }),
-            }),
-          ],
-        }),
-      ]),
+    const academic = students.find(({ enrollments }) =>
+      enrollments.some(({ enrollmentType }) => enrollmentType === 'MASTER'),
     );
+    expect(academic?.selectedPhotoDocument?.mimeType).toBe('image/png');
+    expect(academic?.qualifications).toHaveLength(1);
+    expect(academic?.qualifications[0].equivalencyStatus).toBe('APPROVED');
+    expect(
+      academic?.qualifications[0].documents.map(({ mimeType }) => mimeType),
+    ).toEqual(['application/pdf']);
+    const enrollments = students.flatMap((student) => student.enrollments);
+    const master = enrollments.find(
+      ({ enrollmentType }) => enrollmentType === 'MASTER',
+    );
+    expect(master?.theses).toHaveLength(1);
+    expect(master?.theses[0].team.map(({ role }) => role).sort()).toEqual([
+      'CO_SUPERVISOR',
+      'MAIN',
+    ]);
+    const professional = enrollments.find(
+      ({ enrollmentType }) => enrollmentType === 'PROFESSIONAL',
+    );
+    expect(professional?.academicSupervisor?.affiliation).toBe('INTERNAL');
     expect(
       await prisma.supervisor.count({
         where: { externalApprovalStatus: 'APPROVED' },
