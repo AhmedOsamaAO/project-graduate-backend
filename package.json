@@ -17,11 +17,13 @@
     "prisma:validate": "prisma validate --config prisma7.config.ts",
     "prisma:migrate": "prisma migrate dev --config prisma7.config.ts",
     "prisma:deploy": "prisma migrate deploy --config prisma7.config.ts",
+    "prisma:status": "prisma migrate status --config prisma7.config.ts",
     "prisma:studio": "prisma studio --config prisma7.config.ts",
     "demo:build": "tsc -p tsconfig.demo.json",
     "demo:seed": "node dist-demo/demo/synthetic-demo-main.js",
     "session:cleanup": "node dist/staff-access/session-cleanup-main.js",
     "staff": "node dist/staff-access/operator-main.js",
+    "smoke": "node dist/operations/smoke-main.js",
     "start": "NODE_ENV=${NODE_ENV:-development} nest start",
     "start:dev": "NODE_ENV=${NODE_ENV:-development} nest start --watch",
     "start:debug": "NODE_ENV=${NODE_ENV:-development} nest start --debug --watch",
@@ -34,7 +36,10 @@
     "test:cov": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
     "test:debug": "node --inspect-brk --experimental-vm-modules -r tsconfig-paths/register -r ts-node/register node_modules/jest/bin/jest.js --runInBand",
     "test:db": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-db.json --runInBand",
-    "test:e2e": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-e2e.json --runInBand"
+    "test:e2e": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config ./test/jest-e2e.json --runInBand",
+    "test:record-path": "npm run test:e2e -- --runTestsByPath test/full-record-path.e2e-spec.ts",
+    "test:record-path:restored": "GRADUATE_REHEARSAL=1 npm run test:record-path",
+    "test:file-crash": "npm run test:db -- --runTestsByPath test/database/documents-crash-recovery.db-spec.ts test/database/document-deletion.db-spec.ts --testNamePattern SIGKILL"
   },
   "dependencies": {
     "@inquirer/prompts": "^7.10.1",
